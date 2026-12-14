@@ -1,0 +1,17 @@
+{
+  "name": "memoria-estendida",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "bench": "bun bench/run.ts",
+    "memd": "bun memd/src/main.ts",
+    "memdctl": "./scripts/memdctl"
+  },
+  "devDependencies": {
+    "@opencode/plugin": "2.5.1",
+    "@types/bun": "latest",
+    "typescript": "^5.9.3"
+  }
+}

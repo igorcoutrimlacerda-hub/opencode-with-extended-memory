@@ -1,0 +1,5 @@
+node_modules/
+*.log
+.memd/
+.DS_Store
+bench/results/

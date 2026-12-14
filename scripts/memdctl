@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+# Controle do serviço local memd (Memória Estendida v0.3)
+set -euo pipefail
+
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do SELF="$(readlink "$SELF")"; done
+REPO="$(cd "$(dirname "$SELF")/.." && pwd -P)"
+MEMD_HOME="${MEMD_HOME:-$HOME/.memd}"
+LOG="$MEMD_HOME/memd.log"
+SERVICE="$MEMD_HOME/service.json"
+TOKEN_FILE="$MEMD_HOME/token"
+
+find_bun() {
+  if [ -n "${MEMORIA_BUN:-}" ] && [ -x "${MEMORIA_BUN}" ]; then echo "$MEMORIA_BUN"; return 0; fi
+  if command -v bun >/dev/null 2>&1; then command -v bun; return 0; fi
+  if command -v opencode-cli >/dev/null 2>&1; then command -v opencode-cli; return 0; fi
+  local dir
+  dir="$HOME/Library/Application Support/ai.opencode.desktop/cli"
+  if [ -d "$dir" ]; then
+    local latest
+    latest="$(ls -1d "$dir"/*/opencode-cli 2>/dev/null | sort | tail -n 1 || true)"
+    if [ -n "$latest" ] && [ -x "$latest" ]; then echo "$latest"; return 0; fi
+  fi
+  return 1
+}
+
+BUN_BIN="${BUN_BIN:-$(find_bun || true)}"
+if [ -z "$BUN_BIN" ]; then
+  echo "Não encontrei o binário Bun/OpenCode. Defina MEMORIA_BUN=/caminho/do/bun." >&2
+  exit 1
+fi
+
+run_bun() {
+  BUN_BE_BUN=1 "$BUN_BIN" "$@"
+}
+
+service_pid() {
+  if [ -f "$SERVICE" ]; then
+    run_bun -e 'try { const s = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (s.pid) console.log(s.pid); } catch {}' "$SERVICE"
+  fi
+}
+
+is_running() {
+  local pid
+  pid="$(service_pid)"
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+api() {
+  local method="$1" path="$2" body="${3:-}"
+  local token=""
+  [ -f "$TOKEN_FILE" ] && token="$(cat "$TOKEN_FILE")"
+  local url
+  url="$(run_bun -e 'try { const s = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); console.log(`http://${s.host || "127.0.0.1"}:${s.port || 7099}`) } catch { console.log("http://127.0.0.1:7099") }' "$SERVICE")"
+  if [ -n "$body" ]; then
+    curl -sS -X "$method" -H "authorization: Bearer $token" -H 'content-type: application/json' -d "$body" "$url$path"
+  else
+    curl -sS -X "$method" -H "authorization: Bearer $token" "$url$path"
+  fi
+}
+
+cmd_start() {
+  mkdir -p "$MEMD_HOME"
+  chmod 700 "$MEMD_HOME" 2>/dev/null || true
+  if is_running; then
+    echo "memd já está rodando (pid $(service_pid))."
+    return 0
+  fi
+  if [ ! -f "$TOKEN_FILE" ]; then
+    (umask 077; openssl rand -hex 32 > "$TOKEN_FILE" 2>/dev/null || run_bun -e 'console.log(crypto.randomUUID().replaceAll("-", "") + crypto.randomUUID().replaceAll("-", ""))' > "$TOKEN_FILE")
+  fi
+  (cd "$REPO" && MEMD_HOME="$MEMD_HOME" BUN_BE_BUN=1 nohup "$BUN_BIN" "$REPO/memd/src/main.ts" "$@" >> "$LOG" 2>&1 &)
+  local i
+  for i in $(seq 1 50); do
+    if is_running; then
+      echo "memd iniciado (pid $(service_pid)) em $MEMD_HOME"
+      return 0
+    fi
+    sleep 0.2
+  done
+  echo "memd não iniciou; veja $LOG" >&2
+  tail -n 20 "$LOG" >&2 || true
+  return 1
+}
+
+cmd_stop() {
+  if ! is_running; then
+    echo "memd não está rodando."
+    rm -f "$SERVICE"
+    return 0
+  fi
+  local pid
+  pid="$(service_pid)"
+  kill "$pid" 2>/dev/null || true
+  local i
+  for i in $(seq 1 30); do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
+  rm -f "$SERVICE"
+  echo "memd parado (pid $pid)."
+}
+
+cmd_status() {
+  MEMD_HOME="$MEMD_HOME" run_bun "$REPO/memd/src/main.ts" --check
+  if is_running; then
+    api GET /v1/status
+    echo
+  else
+    echo "memd parado."
+  fi
+}
+
+cmd_logs() {
+  touch "$LOG"
+  if [ "${1:-}" = "-f" ]; then tail -n 100 -f "$LOG"; else tail -n "${1:-100}" "$LOG"; fi
+}
+
+cmd_sleep() {
+  MEMD_HOME="$MEMD_HOME" run_bun "$REPO/memd/src/main.ts" --sleep
+}
+
+cmd_forget() {
+  local project="${1:-}"
+  shift || true
+  if [ -z "$project" ]; then echo "uso: memdctl forget <projectID> [--confirm <noteID...> | <termo>]" >&2; exit 2; fi
+  if [ "${1:-}" = "--confirm" ]; then
+    shift
+    local ids=""
+    for id in "$@"; do ids="${ids:+$ids,}\"$id\""; done
+    api POST /v1/forget "{\"projectID\":\"$project\",\"noteIDs\":[$ids],\"confirm\":true}"
+  else
+    local query="$*"
+    local escaped
+    escaped="$(run_bun -e 'console.log(JSON.stringify(process.argv[1]))' "$query")"
+    api POST /v1/forget "{\"projectID\":\"$project\",\"query\":$escaped}"
+  fi
+  echo
+}
+
+cmd_doctor() {
+  echo "repo:      $REPO"
+  echo "bun:       $BUN_BIN"
+  echo "memd home: $MEMD_HOME"
+  [ -d "$MEMD_HOME" ] && echo "db:        $(ls -la "$MEMD_HOME"/memoria.db 2>/dev/null || echo 'ainda não criado')"
+  [ -f "$TOKEN_FILE" ] && echo "token:     presente" || echo "token:     ausente"
+  [ -f "$SERVICE" ] && echo "service:   $(cat "$SERVICE")" || echo "service:   ausente"
+  if is_running; then echo "estado:    rodando (pid $(service_pid))"; else echo "estado:    parado"; fi
+  [ -L "$HOME/.config/opencode/plugins/memoria" ] && echo "plugin:    $HOME/.config/opencode/plugins/memoria -> $(readlink "$HOME/.config/opencode/plugins/memoria")" || echo "plugin:    symlink ausente"
+  [ -f "$HOME/.config/opencode/opencode.json" ] && echo "opencode:  $HOME/.config/opencode/opencode.json" || echo "opencode:  opencode.json ainda não criado"
+}
+
+case "${1:-status}" in
+  start) shift; cmd_start "$@" ;;
+  stop) cmd_stop ;;
+  restart) cmd_stop; shift; cmd_start "$@" ;;
+  status) cmd_status ;;
+  logs) shift; cmd_logs "$@" ;;
+  sleep) cmd_sleep ;;
+  forget) shift; cmd_forget "$@" ;;
+  doctor) cmd_doctor ;;
+  *)
+    cat <<'EOF' >&2
+uso: memdctl <comando>
+  start [args]           inicia o daemon memd
+  stop                   para o daemon
+  restart [args]         reinicia
+  status                 mostra saudação e /v1/status
+  logs [-f|N]            últimas N linhas do log (ou segue com -f)
+  sleep                  roda a consolidação agora (--sleep)
+  forget <proj> [termo]  lista candidatos a remoção
+  forget <proj> --confirm <ids...>
+  doctor                 diagnóstico da instalação
+EOF
+    exit 2
+    ;;
+esac

@@ -1,0 +1,163 @@
+import { existsSync, statSync } from "node:fs";
+import { isAbsolute, join, normalize, relative } from "node:path";
+import type { SlotRow } from "../db.ts";
+import { normalizeWs } from "../util.ts";
+import type { EvidenceType, NoteStatus, NoteType, ToolAction } from "./types.ts";
+
+export const TEST_COMMAND =
+  /(^|\s)(bun|npm|pnpm|yarn|npx|vitest|jest|pytest|python3?\s+-m\s+(pytest|unittest)|go\s+test|cargo\s+test|make\s+(test|check)|dotnet\s+test|mvn\s+test|gradle\s+test|rspec|phpunit)(\s|$)|(\btest(e|s)?\b)/i;
+
+export function parseTools(slot: Pick<SlotRow, "tools_json">): ToolAction[] {
+  try {
+    const value = JSON.parse(slot.tools_json);
+    return Array.isArray(value) ? (value as ToolAction[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function toolText(tools: ToolAction[]): string {
+  const chunks: string[] = [];
+  for (const tool of tools) {
+    const input = tool.input ?? {};
+    const cmd = typeof input.command === "string" ? input.command : "";
+    const path = typeof input.filePath === "string" ? input.filePath : typeof input.path === "string" ? input.path : "";
+    chunks.push(`${tool.name} ${cmd} ${path}`.trim());
+    if (tool.content) chunks.push(tool.content);
+    if (tool.error) chunks.push(tool.error);
+    if (tool.metadata) {
+      try {
+        chunks.push(JSON.stringify(tool.metadata));
+      } catch {
+        // ignore circular metadata
+      }
+    }
+  }
+  return chunks.join("\n");
+}
+
+export function testText(tools: ToolAction[]): string {
+  const chunks: string[] = [];
+  for (const tool of tools) {
+    const input = tool.input ?? {};
+    const cmd = typeof input.command === "string" ? input.command : "";
+    const isTest = TEST_COMMAND.test(cmd) || TEST_COMMAND.test(tool.name);
+    if (!isTest) continue;
+    chunks.push(cmd, tool.content ?? "", tool.error ?? "");
+  }
+  return chunks.join("\n");
+}
+
+export function fullSlotText(slot: SlotRow): string {
+  return [slot.user_text, slot.assistant_text, slot.actions_text, toolText(parseTools(slot))].join("\n");
+}
+
+function includesNormalized(haystack: string, needle: string): boolean {
+  if (!needle.trim()) return false;
+  const h = normalizeWs(haystack).toLowerCase();
+  const n = normalizeWs(needle).toLowerCase();
+  return h.includes(n);
+}
+
+export interface EvidenceLocation {
+  ok: boolean;
+  evidenceType: EvidenceType;
+  reason?: string;
+}
+
+/**
+ * Deterministic verifier: the literal excerpt must exist in the recorded slot.
+ * Whitespace and case are normalized; everything else is literal.
+ */
+export function locateEvidence(slot: SlotRow, evidence: string): EvidenceLocation {
+  const quote = normalizeWs(evidence);
+  if (quote.length < 6) return { ok: false, evidenceType: "assistente", reason: "evidencia_curta" };
+  if (quote.length > 600) return { ok: false, evidenceType: "assistente", reason: "evidencia_longa" };
+  const tools = parseTools(slot);
+  const hasUser = includesNormalized(slot.user_text, quote);
+  const hasTest = includesNormalized(testText(tools), quote);
+  const hasTool = includesNormalized(toolText(tools), quote);
+  const hasAssistant = includesNormalized(slot.assistant_text, quote);
+  if (!hasUser && !hasTest && !hasTool && !hasAssistant) {
+    return { ok: false, evidenceType: "assistente", reason: "evidencia_nao_encontrada" };
+  }
+  if (hasUser) return { ok: true, evidenceType: "usuario" };
+  if (hasTest) return { ok: true, evidenceType: "teste" };
+  if (hasTool) return { ok: true, evidenceType: "ferramenta" };
+  return { ok: true, evidenceType: "assistente" };
+}
+
+/**
+ * Status comes from explicit rules, never from a model-reported confidence.
+ * Lessons are causal claims and stay hypotheses until independent confirmation.
+ */
+export function classifyStatus(type: NoteType, evidenceType: EvidenceType): NoteStatus {
+  if (type === "licao") return "hipotese";
+  if (evidenceType === "usuario") return "confirmada";
+  if (evidenceType === "teste") return "confirmada";
+  if (evidenceType === "ferramenta") return "confirmada";
+  return "hipotese";
+}
+
+/** Independent confirmation: another source turn with another evidence type or episode. */
+export function isIndependentConfirmation(
+  previous: { evidenceSlot: string | null; evidenceType: string; episodeID: string | null },
+  next: { slotID: string; evidenceType: EvidenceType; episodeID?: string | null },
+): boolean {
+  if (previous.evidenceSlot && previous.evidenceSlot === next.slotID) return false;
+  const differentEvidence = previous.evidenceType !== next.evidenceType;
+  const differentEpisode = Boolean(previous.episodeID && next.episodeID && previous.episodeID !== next.episodeID);
+  return differentEvidence || differentEpisode;
+}
+
+export function existingFiles(projectDir: string, files: string[]): string[] {
+  const out = new Set<string>();
+  for (const raw of files) {
+    if (!raw || raw.length > 300) continue;
+    const candidate = raw.startsWith("file://") ? raw.slice("file://".length) : raw;
+    const abs = isAbsolute(candidate) ? normalize(candidate) : join(projectDir, candidate);
+    try {
+      if (!existsSync(abs) || !statSync(abs).isFile()) continue;
+      const rel = relative(projectDir, abs);
+      out.add(rel.startsWith("..") ? candidate : rel);
+    } catch {
+      // ignore unreadable paths
+    }
+  }
+  return [...out];
+}
+
+export function inferTypeFromText(text: string): NoteType {
+  const t = text.toLowerCase();
+  if (/\b(prefir|prefere|preferimos|gosto|odeio|sempre use|nunca use|estilo|convenc)/.test(t)) return "preferencia";
+  if (/\b(decid|decidimos|escolh|escolhemos|adotamos|vamos usar|ficou definido)/.test(t)) return "decisao";
+  if (/\b(comando|rodar|execut|npm |pnpm |bun |yarn |make |pytest|cargo |go test)/.test(t)) return "comando";
+  if (/\b(cuidado|evite|nunca |sempre |não use|nao use|restri)/.test(t)) return "restricao";
+  return "fato";
+}
+
+export function stripMemoryPrefix(text: string): string {
+  return text
+    .replace(
+      /^\s*(por favor,?\s*)?(lembre[- ]se(?:\s+de)?(?:\s+que)?|lembra(?:\s+de)?(?:\s+que)?|memorize(?:\s+que)?|anote(?:\s+que)?|guarde(?:\s+que)?|registre(?:\s+que)?|salve(?:\s+que)?|remember(?:\s+that)?|note(?:\s+that)?)\s*[:,-]?\s*/i,
+      "",
+    )
+    .replace(/\s*(ok|okay|por favor)\s*[.!]?\s*$/i, "")
+    .trim();
+}
+
+export function wantsRemember(text: string): boolean {
+  return /\b(lembre[- ]se|lembra de|memorize|anote|guarde isso|registre isso|salve na mem[oó]ria|remember this|save (this|that) to memory)\b/i.test(
+    text,
+  );
+}
+
+export function wantsForget(text: string): boolean {
+  return /\b(esque[cç]a|esquecer|apague da mem[oó]ria|remova da mem[oó]ria|forget (this|that)|delete from memory)\b/i.test(text);
+}
+
+export function wantsRecall(text: string): boolean {
+  return /\b(como (n[oó]s )?(resolvemos|fizemos|corrigimos)|lembra (de|quando)|j[aá] (vimos|aconteceu|resolvemos)|da outra vez|how did we (solve|fix|do))\b/i.test(
+    text,
+  );
+}
