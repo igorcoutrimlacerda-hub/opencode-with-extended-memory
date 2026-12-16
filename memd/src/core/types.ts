@@ -1,5 +1,5 @@
 export type NoteType = "fato" | "decisao" | "preferencia" | "comando" | "licao" | "restricao";
-export type NoteStatus = "confirmada" | "hipotese";
+export type NoteStatus = "confirmada" | "hipotese" | "contestada" | "desatualizada";
 export type EvidenceType = "teste" | "ferramenta" | "usuario" | "assistente";
 export type Scope = "projeto" | "global";
 
@@ -42,6 +42,7 @@ export interface NoteProposal {
   files?: string[];
   conditions?: string;
   replaces?: string;
+  roles?: string[];
 }
 
 export interface TaskProposal {

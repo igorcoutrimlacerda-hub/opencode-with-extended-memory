@@ -59,6 +59,10 @@ export interface ToolPayload {
 }
 
 export class MemdClient {
+  private writerCapability?: string;
+  private writerSessionID?: string;
+  private writerExpiresAt = 0;
+
   constructor(
     readonly baseUrl: string,
     readonly tokenFile: string,
@@ -69,15 +73,55 @@ export class MemdClient {
     return readToken(this.tokenFile);
   }
 
+  /** Issues/refreshes an in-memory write capability for the canonical Software Engineer primary session only. */
+  async ensureWriterCapability(input: {
+    sessionID: string;
+    agent?: string;
+    projectID?: string;
+    parentID?: string;
+  }): Promise<boolean> {
+    if (input.parentID || input.agent !== "software-engineer") return false;
+    if (
+      this.writerCapability &&
+      this.writerSessionID === input.sessionID &&
+      this.writerExpiresAt > Date.now() + 60_000
+    ) {
+      return true;
+    }
+    try {
+      const result = await this.request<{ ok?: boolean; capability?: string; expiresAt?: number }>(
+        "/v1/capability/issue",
+        {
+          sessionID: input.sessionID,
+          agent: input.agent,
+          ...(input.projectID ? { projectID: input.projectID } : {}),
+          ...(input.parentID ? { parentID: input.parentID } : {}),
+        },
+      );
+      if (!result.capability) return false;
+      this.writerCapability = result.capability;
+      this.writerSessionID = input.sessionID;
+      this.writerExpiresAt = Number(result.expiresAt ?? 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async request<T>(path: string, body?: unknown, timeoutMs = this.timeoutMs): Promise<T> {
     let response: Response;
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+      authorization: `Bearer ${this.token()}`,
+    };
+    if (this.writerCapability) {
+      headers["x-memd-capability"] = this.writerCapability;
+      headers["x-memd-agent"] = "software-engineer";
+    }
     try {
       response = await fetch(new URL(path, this.baseUrl), {
         method: body === undefined ? "GET" : "POST",
-        headers: {
-          "content-type": "application/json",
-          authorization: `Bearer ${this.token()}`,
-        },
+        headers,
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: AbortSignal.timeout(timeoutMs),
       });
@@ -136,6 +180,9 @@ export class MemdClient {
     query?: string;
     attention?: string;
     hybrid?: boolean;
+    compact?: boolean;
+    agent?: string;
+    forceSnapshot?: boolean;
   }): Promise<Injection> {
     return this.request<Injection>("/v1/inject", input, Math.max(this.timeoutMs, 2500));
   }
@@ -150,8 +197,46 @@ export class MemdClient {
     return this.request<Record<string, unknown>>(`/v1/notes?${params.toString()}`);
   }
 
-  remember(input: { project: ProjectRef; sessionID: string; text: string; type?: string }): Promise<Record<string, unknown>> {
+  remember(input: {
+    project: ProjectRef;
+    sessionID: string;
+    text: string;
+    type?: string;
+    roles?: string[];
+    scope?: string;
+  }): Promise<Record<string, unknown>> {
     return this.request<Record<string, unknown>>("/v1/remember", input);
+  }
+
+  specializations(params: { role?: string; noteID?: string } = {}): Promise<Record<string, unknown>> {
+    const query = new URLSearchParams();
+    if (params.role) query.set("role", params.role);
+    if (params.noteID) query.set("noteID", params.noteID);
+    const qs = query.toString();
+    return this.request<Record<string, unknown>>(`/v1/agent/specializations${qs ? `?${qs}` : ""}`);
+  }
+
+  specializationCandidates(input: { projectID: string; role?: string; eligibleOnly?: boolean; limit?: number }): Promise<Record<string, unknown>> {
+    const query = new URLSearchParams({ projectID: input.projectID });
+    if (input.role) query.set("role", input.role);
+    if (input.eligibleOnly) query.set("eligibleOnly", "true");
+    if (input.limit) query.set("limit", String(input.limit));
+    return this.request<Record<string, unknown>>(`/v1/agent/specializations/candidates?${query.toString()}`);
+  }
+
+  promoteSpecialization(input: {
+    projectID: string;
+    noteID: string;
+    role?: string;
+    scope?: string;
+    reason?: string;
+    confirm?: boolean;
+  }): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>("/v1/agent/specializations/promote", input);
+  }
+
+  demoteSpecialization(input: { projectID: string; noteID: string; role?: string; reason?: string }): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>("/v1/agent/specializations/demote", input);
   }
 
   forget(input: { projectID: string; query?: string; noteIDs?: string[]; confirm?: boolean }): Promise<Record<string, unknown>> {
@@ -228,6 +313,190 @@ export class MemdClient {
 
   revalidate(projectID: string): Promise<Record<string, unknown>> {
     return this.request<Record<string, unknown>>("/v1/revalidate", { projectID }, 15_000);
+  }
+
+  backfillAliases(projectID: string): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>("/v1/aliases/backfill", { projectID });
+  }
+
+  plans(projectID: string, status?: string): Promise<Record<string, unknown>> {
+    const params = new URLSearchParams({ projectID });
+    if (status) params.set("status", status);
+    return this.request<Record<string, unknown>>(`/v1/plans?${params.toString()}`);
+  }
+
+  plan(projectID: string, planID: string): Promise<Record<string, unknown>> {
+    const params = new URLSearchParams({ projectID, planID });
+    return this.request<Record<string, unknown>>(`/v1/plans?${params.toString()}`);
+  }
+
+  createPlan(input: {
+    project: ProjectRef;
+    sessionID?: string;
+    title?: string;
+    goal?: string;
+    scope?: string;
+    acceptance?: string;
+    risks?: string[];
+    steps?: Array<Record<string, unknown>>;
+  }): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>("/v1/plans", input);
+  }
+
+  updatePlan(input: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>("/v1/plans/update", input);
+  }
+
+  planStep(input: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>("/v1/plans/step", input);
+  }
+
+  planCheckpoint(input: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>("/v1/plans/checkpoint", input);
+  }
+
+  planNext(projectID: string, planID?: string): Promise<Record<string, unknown>> {
+    const params = new URLSearchParams({ projectID });
+    if (planID) params.set("planID", planID);
+    return this.request<Record<string, unknown>>(`/v1/plans/next?${params.toString()}`);
+  }
+
+  planResult(input: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>("/v1/plans/result", input);
+  }
+
+  planVerify(input: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>("/v1/plans/verify", input);
+  }
+
+  planLease(input: { projectID: string; planID: string; sessionID: string; ttlMs?: number }): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>("/v1/plans/lease", input);
+  }
+
+  planRelease(input: { projectID: string; planID: string; sessionID: string }): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>("/v1/plans/release", input);
+  }
+
+  planStart(input: { projectID: string; planID: string; sessionID: string; stepID?: string }): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>("/v1/plans/start", input);
+  }
+
+  recordEvidence(input: {
+    project: ProjectRef;
+    sessionID: string;
+    tool: string;
+    status: string;
+    agent?: string;
+    input?: unknown;
+    output?: unknown;
+    branch?: string;
+    commitSha?: string;
+  }): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>("/v1/evidence", input);
+  }
+
+  snapshot(projectID: string, input: { level?: string; module?: string } = {}): Promise<Record<string, unknown>> {
+    const params = new URLSearchParams({ projectID });
+    if (input.level) params.set("level", input.level);
+    if (input.module) params.set("module", input.module);
+    return this.request<Record<string, unknown>>(`/v1/snapshot?${params.toString()}`);
+  }
+
+  refreshSnapshot(projectID: string): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>("/v1/snapshot/refresh", { projectID });
+  }
+
+  strategies(projectID: string, input: { role?: string; status?: string; query?: string; limit?: number } = {}): Promise<Record<string, unknown>> {
+    const params = new URLSearchParams({ projectID });
+    if (input.role) params.set("role", input.role);
+    if (input.status) params.set("status", input.status);
+    if (input.query) params.set("query", input.query);
+    if (input.limit) params.set("limit", String(input.limit));
+    return this.request<Record<string, unknown>>(`/v1/strategies?${params.toString()}`);
+  }
+
+  createStrategy(input: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>("/v1/strategies", input);
+  }
+
+  selectStrategy(input: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>("/v1/strategies/select", input);
+  }
+
+  applyStrategy(input: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>("/v1/strategies/apply", input);
+  }
+
+  validateStrategy(input: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>("/v1/strategies/validate", input);
+  }
+
+  retireStrategy(input: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>("/v1/strategies/retire", input);
+  }
+
+  focusState(projectID: string, sessionID: string, agent?: string): Promise<Record<string, unknown>> {
+    const params = new URLSearchParams({ projectID, sessionID });
+    if (agent) params.set("agent", agent);
+    return this.request<Record<string, unknown>>(`/v1/focus/state?${params.toString()}`);
+  }
+
+  focusCandidates(projectID: string, sessionID: string, agent?: string): Promise<Record<string, unknown>> {
+    const params = new URLSearchParams({ projectID, sessionID });
+    if (agent) params.set("agent", agent);
+    return this.request<Record<string, unknown>>(`/v1/focus/candidates?${params.toString()}`);
+  }
+
+  focusSnapshots(projectID: string, status?: string): Promise<Record<string, unknown>> {
+    const params = new URLSearchParams({ projectID });
+    if (status) params.set("status", status);
+    return this.request<Record<string, unknown>>(`/v1/focus/snapshots?${params.toString()}`);
+  }
+
+  focusAction(action: string, input: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>(`/v1/focus/${action}`, input);
+  }
+
+  focusSignals(projectID: string, status?: string): Promise<Record<string, unknown>> {
+    const params = new URLSearchParams({ projectID });
+    if (status) params.set("status", status);
+    return this.request<Record<string, unknown>>(`/v1/focus/signals?${params.toString()}`);
+  }
+
+  focusCalibration(projectID: string, minSamples = 2): Promise<Record<string, unknown>> {
+    const params = new URLSearchParams({ projectID, minSamples: String(minSamples) });
+    return this.request<Record<string, unknown>>(`/v1/focus/calibration?${params.toString()}`);
+  }
+
+  metacognition(projectID: string, days = 30): Promise<Record<string, unknown>> {
+    const params = new URLSearchParams({ projectID, days: String(days) });
+    return this.request<Record<string, unknown>>(`/v1/metacognition?${params.toString()}`);
+  }
+
+  ledger(projectID: string): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>(`/v1/ledger?projectID=${encodeURIComponent(projectID)}`);
+  }
+
+  commitLedger(projectID: string, snapshot = false): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>("/v1/ledger/commit", { projectID, snapshot }, 15_000);
+  }
+
+  pullLedger(projectID: string): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>("/v1/ledger/pull", { projectID }, 15_000);
+  }
+
+  restoreLedger(input: { projectID: string; commitSha: string; entityType: string; entityID: string }): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>("/v1/ledger/restore", input, 15_000);
+  }
+
+  map(projectID: string, modulePath?: string): Promise<Record<string, unknown>> {
+    const params = new URLSearchParams({ projectID });
+    if (modulePath) params.set("module", modulePath);
+    return this.request<Record<string, unknown>>(`/v1/map?${params.toString()}`);
+  }
+
+  refreshMap(projectID: string): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>("/v1/map/refresh", { projectID }, 15_000);
   }
 
   telemetry(body: Record<string, unknown>): Promise<{ ok: boolean }> {

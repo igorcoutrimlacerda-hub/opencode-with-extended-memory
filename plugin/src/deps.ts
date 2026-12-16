@@ -5,6 +5,7 @@ export interface SessionLite {
   id?: string;
   parentID?: string;
   title?: string;
+  agent?: string;
   location?: { directory?: string };
 }
 

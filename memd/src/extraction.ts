@@ -1,13 +1,15 @@
 import type { Config } from "./config.ts";
 import type { NoteRow, ProjectRow, SlotRow, Store } from "./db.ts";
-import { clip, jaccard, normalizeWs, now, parseJsonLoose, randomId } from "./util.ts";
+import { clip, jaccard, normalizeWs, now, parseJsonLoose, randomId, sha1 } from "./util.ts";
 import { applyEpisodeLesson, episodeSlots } from "./core/episodes.ts";
 import { saveVerifiedNote } from "./core/notes.ts";
 import { upsertTask } from "./core/tasks.ts";
 import type { EpisodeLesson, ExtractionResult, NoteProposal, Scope, TaskProposal } from "./core/types.ts";
 import { NOTE_TYPES } from "./core/types.ts";
 import { searchNotes } from "./core/search.ts";
-import { extractEpisodePrompt, extractTurnPrompt, generateText, LLMError, llmBlocked, markLLMBlocked } from "./llm.ts";
+import { extractEpisodePrompt, extractTurnPrompt, generateText, LLMError, llmBlocked, llmProviderName, markLLMBlocked, auxUsageToday } from "./llm.ts";
+import { isExternalProcessingAllowed } from "./core/privacy.ts";
+import { parseTools } from "./core/verify.ts";
 
 export interface ExtractResult {
   notes: number;
@@ -90,9 +92,36 @@ function sanitizeProposals(raw: unknown, config: Config): NoteProposal[] {
       files,
       conditions: typeof value.conditions === "string" ? value.conditions.slice(0, 300) : undefined,
       replaces: typeof value.replaces === "string" ? value.replaces : undefined,
+      roles: Array.isArray(value.roles) ? value.roles.filter((role): role is string => typeof role === "string") : undefined,
     });
   }
   return out;
+}
+
+function hasJSONItems(text: string): boolean {
+  try {
+    const value = JSON.parse(text) as unknown;
+    return Array.isArray(value) && value.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+function isTrivialTurn(slot: SlotRow): boolean {
+  if (parseTools(slot).length > 0) return false;
+  if (slot.actions_text.trim().length > 0) return false;
+  if (hasJSONItems(slot.files_json) || hasJSONItems(slot.commands_json) || hasJSONItems(slot.errors_json)) return false;
+  return slot.user_text.trim().length < 160 && slot.assistant_text.trim().length < 600;
+}
+
+function hasEpisodeActivity(slots: SlotRow[]): boolean {
+  return slots.some(
+    (slot) =>
+      parseTools(slot).length > 0 ||
+      slot.actions_text.trim().length > 0 ||
+      hasJSONItems(slot.errors_json) ||
+      hasJSONItems(slot.commands_json),
+  );
 }
 
 export async function extractTurn(store: Store, config: Config, slotID: string): Promise<ExtractResult> {
@@ -100,9 +129,30 @@ export async function extractTurn(store: Store, config: Config, slotID: string):
   if (!slot) return { notes: 0, duplicates: 0, rejected: 0, tasks: 0, source: "deterministico" };
   const project = store.get<ProjectRow>("SELECT * FROM projects WHERE id = ?", [slot.project_id]);
   if (!project) return { notes: 0, duplicates: 0, rejected: 0, tasks: 0, source: "deterministico" };
+  const slotHash = sha1(
+    [slot.user_text, slot.assistant_text, slot.actions_text, slot.tools_json, slot.files_json, slot.commands_json, slot.errors_json].join("\n"),
+  );
+  if (slot.extract_hash === slotHash && slot.extract_result) {
+    try {
+      return JSON.parse(slot.extract_result) as ExtractResult;
+    } catch {
+      // fall through and re-extract
+    }
+  }
+  const stash = (result: ExtractResult): ExtractResult => {
+    store.run("UPDATE slots SET extract_hash = ?, extracted_at = ?, extract_result = ? WHERE id = ?", [
+      slotHash,
+      now(),
+      JSON.stringify(result),
+      slot.id,
+    ]);
+    return result;
+  };
 
-  const deterministic = applyProposals(store, config, project, slot, deterministicProposals(slot), "deterministico");
-  const blocked = llmBlocked(store);
+  const deterministicProposalsList = deterministicProposals(slot);
+  const deterministic = applyProposals(store, config, project, slot, deterministicProposalsList, "deterministico");
+  if (!isExternalProcessingAllowed(config, project.id)) return deterministic;
+  const blocked = llmBlocked(store, config);
   if (!config.llm.enabled || blocked.blocked) {
     if (blocked.blocked) {
       store.run("INSERT INTO discard_log(id, project_id, session_id, ts, reason, payload) VALUES(?, ?, ?, ?, 'llm_bloqueado', ?)", [
@@ -115,18 +165,23 @@ export async function extractTurn(store: Store, config: Config, slotID: string):
     }
     return deterministic;
   }
+  if (auxUsageToday(store, config).exceeded) return deterministic;
+  if (config.llm.skipTrivialTurns !== false && deterministicProposalsList.length === 0 && isTrivialTurn(slot)) {
+    return stash(deterministic);
+  }
 
   const similar = searchNotes(store, {
     projectID: project.id,
     query: `${slot.user_text}\n${slot.assistant_text}`,
     includeHypotheses: true,
     includeGlobal: true,
-    limit: 20,
+    limit: 8,
   }).map((hit) => hit.note);
 
   const started = now();
   try {
-    const { text } = await generateText(config, extractTurnPrompt(config, slot, similar));
+    const prompt = extractTurnPrompt(config, slot, similar);
+    const { text, usage } = await generateText(config, prompt, store);
     const parsed = parseJsonLoose<ExtractionResult>(text);
     if (!parsed) throw new LLMError("resposta_invalida");
     const proposals = sanitizeProposals(parsed.notes, config);
@@ -150,56 +205,79 @@ export async function extractTurn(store: Store, config: Config, slotID: string):
         project.id,
         slot.session_id,
         started,
-        config.llm.providerID,
+        llmProviderName(config),
         config.llm.modelID,
-        Math.ceil(extractTurnPrompt(config, slot, similar).length / 4),
-        Math.ceil(text.length / 4),
+        usage?.inputTokens ?? Math.ceil(prompt.length / 4),
+        usage?.outputTokens ?? Math.ceil(text.length / 4),
         now() - started,
       ],
     );
-    return {
+    return stash({
       notes: deterministic.notes + model.notes,
       duplicates: deterministic.duplicates + model.duplicates,
       rejected: deterministic.rejected + model.rejected,
       tasks,
       source: model.notes + model.duplicates > 0 ? "misto" : "deterministico",
-    };
+    });
   } catch (error) {
     const failure = error as LLMError;
     if (failure.rateLimited) {
       const until = now() + (failure.retryAfterMs ?? 30 * 60_000);
-      markLLMBlocked(store, until, failure.message);
+      markLLMBlocked(store, until, failure.message, config);
     }
     store.run(
       "INSERT INTO discard_log(id, project_id, session_id, ts, reason, payload) VALUES(?, ?, ?, ?, 'extracao_falhou', ?)",
       [randomId("disc"), project.id, slot.session_id, now(), JSON.stringify({ slotID, error: String(failure.message) })],
     );
     if (failure.rateLimited) throw failure;
-    return deterministic;
+    return stash(deterministic);
   }
 }
 
 export async function extractEpisode(store: Store, config: Config, episodeID: string): Promise<{ updated: boolean; reason?: string }> {
   const episode = store.get<{ id: string; project_id: string }>("SELECT id, project_id FROM episodes WHERE id = ?", [episodeID]);
   if (!episode) return { updated: false, reason: "episodio_inexistente" };
-  const blocked = llmBlocked(store);
+  if (!isExternalProcessingAllowed(config, episode.project_id)) return { updated: false, reason: "processamento_externo_restringido" };
+  const blocked = llmBlocked(store, config);
   if (!config.llm.enabled || blocked.blocked) {
     if (blocked.blocked) throw new LLMError("llm_bloqueado", { rateLimited: true, retryAfterMs: Math.max(60_000, blocked.until - now()) });
     return { updated: false, reason: "llm_desativado" };
   }
+  if (auxUsageToday(store, config).exceeded) return { updated: false, reason: "orcamento_auxiliar_excedido" };
   const slots = episodeSlots(store, episodeID);
   if (slots.length === 0) return { updated: false, reason: "episodio_vazio" };
+  if (!hasEpisodeActivity(slots)) {
+    applyEpisodeLesson(store, episodeID, {});
+    return { updated: true, reason: "sem_atividade" };
+  }
   const row = store.get<import("./db.ts").EpisodeRow>("SELECT * FROM episodes WHERE id = ?", [episodeID])!;
   try {
-    const { text } = await generateText(config, extractEpisodePrompt(config, row, slots));
+    const prompt = extractEpisodePrompt(config, row, slots);
+    const started = now();
+    const { text, usage } = await generateText(config, prompt, store);
     const lesson = parseJsonLoose<EpisodeLesson>(text);
+    store.run(
+      "INSERT INTO model_calls(id, project_id, session_id, ts, kind, source, provider, model, input_tokens, output_tokens, latency_ms, finish) VALUES(?, ?, ?, ?, 'aux', 'extract_episode', ?, ?, ?, ?, ?, ?)",
+      [
+        randomId("call"),
+        episode.project_id,
+        row.session_id,
+        started,
+        llmProviderName(config),
+        config.llm.modelID,
+        usage?.inputTokens ?? Math.ceil(prompt.length / 4),
+        usage?.outputTokens ?? Math.ceil(text.length / 4),
+        now() - started,
+        lesson ? "ok" : "invalid",
+      ],
+    );
     if (!lesson) return { updated: false, reason: "resposta_invalida" };
     const applied = applyEpisodeLesson(store, episodeID, lesson);
     return { updated: applied.updated, reason: applied.rejected };
   } catch (error) {
     const failure = error as LLMError;
     if (failure.rateLimited) {
-      markLLMBlocked(store, now() + (failure.retryAfterMs ?? 30 * 60_000), failure.message);
+      markLLMBlocked(store, now() + (failure.retryAfterMs ?? 30 * 60_000), failure.message, config);
       throw failure;
     }
     return { updated: false, reason: failure.message };

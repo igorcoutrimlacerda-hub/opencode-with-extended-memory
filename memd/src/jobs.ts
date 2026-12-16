@@ -6,8 +6,18 @@ import { putBoard } from "./core/whiteboard.ts";
 import { revalidateProject } from "./core/revalidate.ts";
 import { extractEpisode, extractTurn } from "./extraction.ts";
 import { generateGuide, sleepProject } from "./guide.ts";
-import { generateText, LLMError, llmBlocked, markLLMBlocked, reflectPrompt } from "./llm.ts";
+import { auxUsageToday, generateText, LLMError, llmBlocked, llmProviderName, markLLMBlocked, reflectPrompt } from "./llm.ts";
+import { flushProjectLedger, syncFromGit } from "./ledger.ts";
+import { indexProjectRag } from "./indexing/indexer.ts";
+import { embedNotesSemantic } from "./core/embeddings.ts";
+import { rebuildProjectGraph } from "./graph.ts";
+import { refreshProjectMap } from "./maps.ts";
+import { enrichAliases } from "./semantic.ts";
 import { gitInfo } from "./util.ts";
+import { scanSpecializations } from "./core/specializations.ts";
+import { buildProjectSnapshot } from "./snapshot.ts";
+import { scanAttentionSignals } from "./core/attention.ts";
+import { isExternalProcessingAllowed } from "./core/privacy.ts";
 
 const MAX_ATTEMPTS = 6;
 const BASE_DELAY = 30_000;
@@ -18,7 +28,9 @@ interface Payload {
   projectID?: string;
   sessionID?: string;
   focus?: string;
+  force?: boolean;
 }
+// map_refresh uses force when manually triggered even if autoRefresh is off.
 
 function parsePayload(job: JobRow): Payload {
   try {
@@ -66,6 +78,20 @@ export class Worker {
     let processed = 0;
     try {
       this.scheduleSleep();
+      try {
+        scanAttentionSignals(this.store, this.config);
+      } catch {
+        // atenção periférica é acessória e nunca deve bloquear jobs
+      }
+      if (this.config.git.enabled && this.config.git.syncFromGit !== false) {
+        for (const project of this.store.all<{ id: string }>("SELECT id FROM projects WHERE excluded = 0")) {
+          try {
+            syncFromGit(this.store, this.config, project.id);
+          } catch {
+            // sync errors must not block jobs
+          }
+        }
+      }
       for (let i = 0; i < 4; i++) {
         const job = this.store.get<JobRow>(
           "SELECT * FROM jobs WHERE state = 'pendente' AND run_after <= ? ORDER BY run_after LIMIT 1",
@@ -119,17 +145,14 @@ export class Worker {
       if (failure instanceof LLMError) {
         if (failure.rateLimited) {
           delay = Math.max(delay, failure.retryAfterMs ?? 30 * 60_000);
-          markLLMBlocked(this.store, now() + delay, failure.message);
+          markLLMBlocked(this.store, now() + delay, failure.message, this.config);
         }
-        if (!failure.rateLimited && attempts >= MAX_ATTEMPTS) {
-          this.store.run(
-            "UPDATE jobs SET state = 'falhou', attempts = ?, last_error = ?, updated_at = ? WHERE id = ?",
-            [attempts, clip(failure.message, 500), now(), job.id],
-          );
-          this.store.run(
-            "INSERT INTO discard_log(id, project_id, session_id, ts, reason, payload) VALUES(?, ?, ?, ?, 'job_falhou', ?)",
-            [randomId("disc"), job.project_id, job.session_id, now(), JSON.stringify({ kind: job.kind, error: failure.message })],
-          );
+        if ((failure.permanent || !failure.rateLimited) && attempts >= MAX_ATTEMPTS) {
+          this.markJobFailed(job, attempts, failure.message);
+          return;
+        }
+        if (failure.permanent) {
+          this.markJobFailed(job, attempts, failure.message);
           return;
         }
       }
@@ -138,6 +161,19 @@ export class Worker {
         [attempts, now() + delay, clip(failure.message, 500), now(), job.id],
       );
     }
+  }
+
+  private markJobFailed(job: JobRow, attempts: number, message: string): void {
+    this.store.run("UPDATE jobs SET state = 'falhou', attempts = ?, last_error = ?, updated_at = ? WHERE id = ?", [
+      attempts,
+      clip(message, 500),
+      now(),
+      job.id,
+    ]);
+    this.store.run(
+      "INSERT INTO discard_log(id, project_id, session_id, ts, reason, payload) VALUES(?, ?, ?, ?, 'job_falhou', ?)",
+      [randomId("disc"), job.project_id, job.session_id, now(), JSON.stringify({ kind: job.kind, error: message })],
+    );
   }
 
   private async dispatch(job: JobRow, payload: Payload): Promise<void> {
@@ -170,6 +206,53 @@ export class Worker {
         if (info.commit) revalidateProject(this.store, project.id, project.directory, info.commit);
         return;
       }
+      case "alias_notes": {
+        if (!job.project_id) return;
+        await enrichAliases(this.store, this.config, job.project_id, Boolean(payload.force));
+        return;
+      }
+      case "ledger_commit": {
+        if (!job.project_id) return;
+        flushProjectLedger(this.store, this.config, job.project_id);
+        return;
+      }
+      case "map_refresh": {
+        if (!job.project_id) return;
+        if (!this.config.map?.enabled) return;
+        if (!this.config.map.autoRefresh && !payload.force) return;
+        refreshProjectMap(this.store, this.config, job.project_id, Boolean(payload.force));
+        return;
+      }
+      case "rag_index": {
+        if (!job.project_id) return;
+        indexProjectRag(this.store, this.config, job.project_id);
+        return;
+      }
+      case "graph_rebuild": {
+        if (!job.project_id) return;
+        if (this.config.rag?.enabled === false || this.config.rag?.indexGraph === false) return;
+        rebuildProjectGraph(this.store, this.config, job.project_id);
+        return;
+      }
+      case "semantic_embed": {
+        if (!job.project_id) return;
+        if (this.config.embeddings.mode !== "semantic-local") return;
+        const result = await embedNotesSemantic(this.store, this.config, job.project_id, 8);
+        if (result.embedded === 0 && result.failed > 0) throw new Error(result.error ?? "falha_embeddings_semanticos");
+        if (result.remaining > 0) this.store.enqueue({ kind: "semantic_embed", projectID: job.project_id, payload: {}, runAfter: now() + 200 });
+        return;
+      }
+      case "specialization_scan": {
+        if (!job.project_id) return;
+        scanSpecializations(this.store, job.project_id);
+        return;
+      }
+      case "snapshot_refresh": {
+        if (!job.project_id) return;
+        if (!this.config.snapshot?.enabled) return;
+        buildProjectSnapshot(this.store, job.project_id);
+        return;
+      }
       case "reflect": {
         if (!job.session_id) return;
         await this.reflect(job.session_id, payload.focus ?? "");
@@ -186,14 +269,18 @@ export class Worker {
     if (!session) return;
     const project = this.store.get<ProjectRow>("SELECT * FROM projects WHERE id = ?", [session.project_id]);
     if (!project) return;
-    const blocked = llmBlocked(this.store);
+    if (!isExternalProcessingAllowed(this.config, project.id)) return;
+    const blocked = llmBlocked(this.store, this.config);
     if (blocked.blocked) throw new LLMError("llm_bloqueado", { rateLimited: true, retryAfterMs: blocked.until - now() });
-    const hits = reflex(this.store, project.id, focus || "estado atual do trabalho").notes.map((hit) => hit.note);
+    if (auxUsageToday(this.store, this.config).exceeded) return;
+    const hits = reflex(this.store, project.id, focus || "estado atual do trabalho", this.config.embeddings.mode === "hash").notes.map((hit) => hit.note);
     const board = this.store.get<{ content: string }>(
       "SELECT content FROM whiteboard WHERE project_id = ? AND session_id = ?",
       [project.id, sessionID],
     );
-    const { text } = await generateText(this.config, reflectPrompt(focus, hits, board?.content ?? ""));
+    const prompt = reflectPrompt(focus, hits, board?.content ?? "");
+    const started = now();
+    const { text, usage } = await generateText(this.config, prompt, this.store);
     const parsed = (() => {
       try {
         return JSON.parse(text) as { whiteboard?: string };
@@ -201,6 +288,21 @@ export class Worker {
         return undefined;
       }
     })();
+    this.store.run(
+      "INSERT INTO model_calls(id, project_id, session_id, ts, kind, source, provider, model, input_tokens, output_tokens, latency_ms, finish) VALUES(?, ?, ?, ?, 'aux', 'reflect', ?, ?, ?, ?, ?, ?)",
+      [
+        randomId("call"),
+        project.id,
+        sessionID,
+        started,
+        llmProviderName(this.config),
+        this.config.llm.modelID,
+        usage?.inputTokens ?? Math.ceil(prompt.length / 4),
+        usage?.outputTokens ?? Math.ceil(text.length / 4),
+        now() - started,
+        parsed?.whiteboard ? "ok" : "invalid",
+      ],
+    );
     if (!parsed?.whiteboard || typeof parsed.whiteboard !== "string") throw new LLMError("resposta_invalida");
     putBoard(this.store, project.id, sessionID, parsed.whiteboard.slice(0, 2000));
   }

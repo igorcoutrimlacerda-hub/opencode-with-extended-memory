@@ -54,6 +54,16 @@ echo "    $PLUGIN_LINK -> $REPO/plugin"
 echo "==> registrando em opencode.json"
 BUN_BE_BUN=1 "$BUN_BIN" "$REPO/scripts/merge-opencode.ts" "$OPENCODE_JSON" "$PLUGIN_LINK"
 
+echo "==> instalando agentes (Software Engineer, Planner, Builder)"
+mkdir -p "$CONFIG_DIR/agents"
+if [ -d "$REPO/agents" ]; then
+  for agent_file in "$REPO"/agents/*.md; do
+    [ -f "$agent_file" ] || continue
+    cp "$agent_file" "$CONFIG_DIR/agents/$(basename "$agent_file")"
+    echo "    $CONFIG_DIR/agents/$(basename "$agent_file")"
+  done
+fi
+
 if [ ! -f "$PLUGIN_CONFIG" ]; then
   echo "==> criando $PLUGIN_CONFIG"
   cat > "$PLUGIN_CONFIG" <<EOF
@@ -91,18 +101,116 @@ if [ ! -f "$MEMD_HOME/config.json" ]; then
     "serviceFile": "~/.local/state/opencode/service.json",
     "timeoutMs": 60000,
     "maxNotesPerTurn": 3,
-    "maxInputChars": 48000
+    "maxInputChars": 12000,
+    "maxOutputTokens": 800,
+    "semanticAliases": true,
+    "maxAuxTokensPerDay": 200000,
+    "maxAuxCallsPerDay": 400,
+    "aliasMinImportance": 0.45,
+    "aliasBatchSize": 24,
+    "skipTrivialTurns": true
   },
   "sleep": { "idleMinutes": 30, "checkEveryMinutes": 5, "maxSlotsPerRun": 200 },
   "injection": {
-    "stableTokens": 1100,
-    "dynamicTokens": 2000,
-    "preferenceTokens": 300,
-    "projectTokens": 600,
-    "taskTokens": 200,
-    "whiteboardTokens": 1500
+    "stableTokens": 800,
+    "dynamicTokens": 1400,
+    "preferenceTokens": 220,
+    "projectTokens": 420,
+    "taskTokens": 140,
+    "whiteboardTokens": 800,
+    "maxHypotheses": 2,
+    "planTokens": 180
   },
-  "embeddings": { "mode": "hash", "dim": 512 },
+  "git": {
+    "enabled": true,
+    "repoDir": "~/.memd/repos",
+    "commitDelayMs": 2000,
+    "authorName": "Memória Estendida",
+    "authorEmail": "memoria@local",
+    "syncFromGit": true
+  },
+  "map": {
+    "enabled": true,
+    "autoRefresh": true,
+    "maxFiles": 5000,
+    "maxFileBytes": 512000,
+    "refreshDelayMs": 3000,
+    "injectTokens": 180
+  },
+  "rag": {
+    "enabled": true,
+    "routing": "deterministic",
+    "fusion": "rrf",
+    "rerank": true,
+    "maxContextTokens": 1400,
+    "maxItemsPerChannel": 4,
+    "rrfK": 60,
+    "indexCode": true,
+    "indexDocuments": true,
+    "indexGraph": true,
+    "chunkChars": 1200,
+    "maxChunksPerFile": 200,
+    "adaptiveFeedback": true
+  },
+  "agents": { "adaptiveTokens": 220, "dynamicTokens": 180, "specializationTokens": 180, "strategiesTokens": 140 },
+  "snapshot": {
+    "enabled": true,
+    "executiveTokens": 420,
+    "compactTokens": 220,
+    "refreshDebounceMs": 2000,
+    "includeInInject": true,
+    "injectWhenChanged": true,
+    "reinjectAfterTurns": 25
+  },
+  "attention": {
+    "enabled": true,
+    "candidateWindow": 6,
+    "maxSuspendedPerAgent": 3,
+    "reassessWithoutProgress": 2,
+    "quickTasksBeforeReassess": 2,
+    "hysteresis": 12,
+    "agingPerCycle": 2,
+    "explorationBudget": 3,
+    "peripheralErrorThreshold": 3,
+    "peripheralWindowMinutes": 15,
+    "neural": {
+      "enabled": false,
+      "modelPath": "~/.memd/models/attention-nn.json",
+      "shadow": true,
+      "rl": {
+        "enabled": false,
+        "learningRate": 0.05,
+        "maxAbsWeight": 0.5,
+        "maxAdjustment": 0.25
+      }
+    },
+    "weights": {
+      "importance": 1.0,
+      "urgency": 0.8,
+      "impact": 0.7,
+      "unblock": 0.8,
+      "effort": -0.4,
+      "progress": 0.6,
+      "confidence": 0.6,
+      "wait": 0.5,
+      "switchCost": -0.7,
+      "learning": 0.4,
+      "neural": 0.0
+    }
+  },
+  "privacy": {
+    "restricted": false,
+    "restrictedProjects": []
+  },
+  "embeddings": {
+    "mode": "hash",
+    "dim": 512,
+    "fallback": "hash",
+    "provider": "ollama",
+    "baseURL": "http://127.0.0.1:11434",
+    "model": "nomic-embed-text",
+    "timeoutMs": 15000
+  },
   "reflection": { "enabled": false },
   "guide": { "mode": "off" },
   "triggers": { "repeatError": 2, "editsWithoutTest": 3 },

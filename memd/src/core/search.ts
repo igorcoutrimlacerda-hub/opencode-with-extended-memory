@@ -69,12 +69,15 @@ function likeNotes(
     params.push(options.type);
   }
   for (const term of terms) {
-    where.push("(n.statement LIKE ? OR n.evidence LIKE ?)");
-    params.push(`%${term}%`, `%${term}%`);
+    where.push("(n.statement LIKE ? OR n.evidence LIKE ? OR COALESCE(a.aliases, '') LIKE ?)");
+    params.push(`%${term}%`, `%${term}%`, `%${term}%`);
   }
   params.push(options.limit * 2);
   return store
-    .all<NoteRow>(`SELECT n.* FROM notes n WHERE ${where.join(" AND ")} LIMIT ?`, params)
+    .all<NoteRow>(
+      `SELECT n.* FROM notes n LEFT JOIN note_aliases a ON a.note_id = n.id WHERE ${where.join(" AND ")} LIMIT ?`,
+      params,
+    )
     .map((note, index) => ({ note, rank: index }));
 }
 
@@ -93,7 +96,9 @@ export function searchNotes(store: Store, options: SearchOptions): SearchHit[] {
   const ts = now();
   const scores = new Map<string, number>();
   base.forEach((hit, index) => {
-    scores.set(hit.note.id, (1 / (1 + index)) * boost(hit.note, options.projectID, ts));
+    // Reciprocal-rank fusion with a smooth decay: a confirmed note ranked a few
+    // positions below a competing hypothesis should still beat it.
+    scores.set(hit.note.id, (1 / (60 + index)) * boost(hit.note, options.projectID, ts));
   });
 
   if (options.hybrid) {
@@ -106,6 +111,7 @@ export function searchNotes(store: Store, options: SearchOptions): SearchHit[] {
       const rrf = 1 / (60 + index + 1);
       const current = scores.get(hit.noteID) ?? 0;
       scores.set(hit.noteID, current + rrf * boost(note, options.projectID, ts));
+
     });
   }
 
@@ -140,14 +146,14 @@ export interface ReflexResult {
 }
 
 /** Fast local search at prompt admission. Deterministic, no model, target < 100 ms. */
-export function reflex(store: Store, projectID: string, text: string): ReflexResult {
+export function reflex(store: Store, projectID: string, text: string, hybrid = false): ReflexResult {
   const notes = searchNotes(store, {
     projectID,
     query: text,
     limit: 10,
     includeHypotheses: true,
     includeGlobal: true,
-    hybrid: false,
+    hybrid,
   });
   const slots = searchSlots(store, projectID, text, 4);
   return { notes, slots };

@@ -1,13 +1,17 @@
 import type { Config } from "../config.ts";
+import { maybeScheduleSnapshotRefresh } from "../snapshot-scheduler.ts";
 import type { NoteRow, ProjectRow, SlotRow, Store } from "../db.ts";
-import { clip, jaccard, normalizeWs, now, randomId, redact } from "../util.ts";
+import { clip, jaccard, normalizeWs, now, randomId, redact, sha1 } from "../util.ts";
 import { recordApplication, recordOutcome } from "./checklist.ts";
-import { findForgetCandidates, forgetNotes, saveExplicit } from "./notes.ts";
+import { findForgetCandidates, saveExplicit } from "./notes.ts";
 import { markNotesUsed } from "./search.ts";
 import { ensureProject, ensureSession, isExcluded, touchSessionTurn } from "./projects.ts";
+import { getProjectMap, maybeScheduleMapRefresh } from "../maps.ts";
 import { reflex } from "./search.ts";
 import type { ProjectRef, ToolAction } from "./types.ts";
 import { fullSlotText, wantsForget, wantsRemember } from "./verify.ts";
+
+const OPEN_SLOT_REUSE_MS = 6 * 60 * 60 * 1000;
 
 export interface StartTurnInput {
   project: ProjectRef;
@@ -26,22 +30,53 @@ export interface StartTurnResult {
   reflex: { notes: Array<{ id: string; statement: string; status: string; type: string }>; slots: number };
   saved?: Array<{ id: string; statement: string; duplicate: boolean }>;
   forgot?: Array<{ id: string; statement: string }>;
+  forgetCandidates?: Array<{ id: string; statement: string; type: string }>;
+}
+
+function findReusableOpenSlot(store: Store, projectID: string, sessionID: string, text: string, ts: number): SlotRow | undefined {
+  const normalized = normalizeWs(redact(text));
+  if (!normalized) return undefined;
+  const candidate = store.get<SlotRow>(
+    `SELECT * FROM slots
+      WHERE project_id = ? AND session_id = ? AND end_hash IS NULL
+        AND (assistant_text = '' OR assistant_text IS NULL)
+        AND ts >= ?
+      ORDER BY ts DESC LIMIT 1`,
+    [projectID, sessionID, ts - OPEN_SLOT_REUSE_MS],
+  );
+  if (!candidate) return undefined;
+  return normalizeWs(candidate.user_text ?? "") === normalized ? candidate : undefined;
 }
 
 function ensureSlot(store: Store, project: ProjectRow, input: StartTurnInput): SlotRow {
-  const id = input.slotID ?? (input.messageID ? `slot_${input.messageID}` : randomId("slot"));
-  const existing = store.get<SlotRow>("SELECT * FROM slots WHERE id = ?", [id]);
+  const explicitID = input.slotID ?? (input.messageID ? `slot_${input.messageID}` : undefined);
   const ts = input.ts ?? now();
-  if (existing) {
-    store.run("UPDATE slots SET user_text = ?, branch = ?, commit_sha = ?, ts = ? WHERE id = ?", [
-      redact(input.text),
-      input.branch ?? existing.branch,
-      input.commit ?? existing.commit_sha,
-      ts,
-      id,
-    ]);
-    return store.get<SlotRow>("SELECT * FROM slots WHERE id = ?", [id])!;
+  if (explicitID) {
+    const existing = store.get<SlotRow>("SELECT * FROM slots WHERE id = ?", [explicitID]);
+    if (existing) {
+      store.run("UPDATE slots SET user_text = ?, branch = ?, commit_sha = ?, ts = ? WHERE id = ?", [
+        redact(input.text),
+        input.branch ?? existing.branch,
+        input.commit ?? existing.commit_sha,
+        ts,
+        explicitID,
+      ]);
+      return store.get<SlotRow>("SELECT * FROM slots WHERE id = ?", [explicitID])!;
+    }
+  } else {
+    const reusable = findReusableOpenSlot(store, project.id, input.sessionID, input.text, ts);
+    if (reusable) {
+      store.run("UPDATE slots SET user_text = ?, branch = ?, commit_sha = ?, ts = ? WHERE id = ?", [
+        redact(input.text),
+        input.branch ?? reusable.branch,
+        input.commit ?? reusable.commit_sha,
+        ts,
+        reusable.id,
+      ]);
+      return store.get<SlotRow>("SELECT * FROM slots WHERE id = ?", [reusable.id])!;
+    }
   }
+  const id = explicitID ?? randomId("slot");
   const count = store.get<{ n: number }>("SELECT COUNT(*) AS n FROM slots WHERE session_id = ?", [input.sessionID])?.n ?? 0;
   store.run(
     `INSERT INTO slots(id, project_id, session_id, message_id, turn_index, ts, branch, commit_sha, user_text, created_at)
@@ -68,11 +103,16 @@ export function startTurn(store: Store, config: Config, input: StartTurnInput): 
     return { enabled: false, slotID: "", reflex: { notes: [], slots: 0 } };
   }
   ensureSession(store, { sessionID: input.sessionID, projectID: project.id, directory: project.directory });
+  const existingMap = getProjectMap(store, project.id);
+  if (!existingMap || (input.commit && existingMap.sourceCommitSha && input.commit !== existingMap.sourceCommitSha)) {
+    maybeScheduleMapRefresh(store, config, project.id);
+  maybeScheduleSnapshotRefresh(store, project.id, config);
+  }
   let slot = ensureSlot(store, project, input);
   store.run("UPDATE slots SET user_text = ? WHERE id = ?", [redact(input.text), slot.id]);
   slot = store.get<SlotRow>("SELECT * FROM slots WHERE id = ?", [slot.id])!;
 
-  const result = reflex(store, project.id, input.text);
+  const result = reflex(store, project.id, input.text, config.embeddings.mode === "hash");
   const ids = result.notes.map((hit) => hit.note.id);
   store.run("UPDATE slots SET reflex_json = ? WHERE id = ?", [JSON.stringify(ids), slot.id]);
 
@@ -93,13 +133,11 @@ export function startTurn(store: Store, config: Config, input: StartTurnInput): 
   }
 
   const forgot: NonNullable<StartTurnResult["forgot"]> = [];
+  const forgetCandidates: NonNullable<StartTurnResult["forgetCandidates"]> = [];
   if (wantsForget(input.text)) {
+    // Pedido em linguagem natural é apenas pré-visualização: preserva notas e quadro até confirmação por ID.
     const candidates = findForgetCandidates(store, project.id, input.text, 5);
-    const strong = candidates.filter((note) => jaccard(note.statement, input.text) >= 0.4).slice(0, 1);
-    for (const note of strong) {
-      forgetNotes(store, project.id, [note.id]);
-      forgot.push({ id: note.id, statement: note.statement });
-    }
+    for (const note of candidates) forgetCandidates.push({ id: note.id, statement: note.statement, type: note.type });
   }
 
   return {
@@ -116,6 +154,7 @@ export function startTurn(store: Store, config: Config, input: StartTurnInput): 
     },
     saved,
     forgot,
+    ...(forgetCandidates.length > 0 ? { forgetCandidates } : {}),
   };
 }
 
@@ -148,7 +187,33 @@ function pathsFromTools(tools: ToolAction[]): string[] {
   return [...files].slice(0, 40);
 }
 
-export function endTurn(store: Store, config: Config, input: EndTurnInput): { slotID: string; queued: boolean } {
+function endHashFor(input: {
+  userText: string;
+  assistantText: string;
+  actions: string[];
+  tools: unknown[];
+  files: string[];
+  commands: string[];
+  errors: string[];
+  checklistIDs: string[];
+  failed: boolean;
+}): string {
+  return sha1(
+    JSON.stringify({
+      userText: input.userText,
+      assistantText: input.assistantText,
+      actions: input.actions,
+      tools: input.tools,
+      files: input.files,
+      commands: input.commands,
+      errors: input.errors,
+      checklistIDs: [...input.checklistIDs].sort(),
+      failed: Boolean(input.failed),
+    }),
+  );
+}
+
+export function endTurn(store: Store, config: Config, input: EndTurnInput): { slotID: string; queued: boolean; reused?: boolean; idempotent?: boolean } {
   const project = ensureProject(store, input.project);
   if (isExcluded(project.directory, config.exclude) || project.excluded === 1) return { slotID: "", queued: false };
   ensureSession(store, { sessionID: input.sessionID, projectID: project.id, directory: project.directory });
@@ -179,6 +244,18 @@ export function endTurn(store: Store, config: Config, input: EndTurnInput): { sl
   const files = pathsFromTools(tools);
   const assistantText = redact(clip(input.assistantText ?? "", 20_000));
   const userText = redact(input.userText ?? existing?.user_text ?? "");
+  const checklistIDs = (input.checklistIDs ?? []).filter((item): item is string => typeof item === "string");
+  const endHash = endHashFor({
+    userText: userText || existing?.user_text || "",
+    assistantText,
+    actions,
+    tools,
+    files,
+    commands,
+    errors,
+    checklistIDs,
+    failed: Boolean(input.failed),
+  });
 
   if (existing) {
     store.run(
@@ -227,35 +304,43 @@ export function endTurn(store: Store, config: Config, input: EndTurnInput): { sl
     );
   }
   const slot = store.get<SlotRow>("SELECT * FROM slots WHERE id = ?", [id])!;
+
+  // Idempotência total de replay: mesmo payload lógico final => sem efeitos colaterais.
+  if (slot.end_hash && slot.end_hash === endHash) {
+    return { slotID: id, queued: false, reused: true, idempotent: true };
+  }
+
   store.indexSlot(slot);
-  touchSessionTurn(store, input.sessionID, ts);
 
   let used: string[] = [];
   try {
-    used = JSON.parse(existing?.reflex_json ?? "[]") as string[];
+    used = JSON.parse((existing?.reflex_json ?? slot.reflex_json) || "[]") as string[];
   } catch {
     used = [];
   }
-  markNotesUsed(store, used.filter((noteID) => typeof noteID === "string"), ts);
-
-  if (input.checklistIDs?.length) {
-    recordApplication(store, input.checklistIDs);
-    recordOutcome(store, project.id, input.checklistIDs, Boolean(input.failed));
-  }
-
-  const unchanged =
-    existing &&
-    existing.assistant_text === assistantText &&
-    existing.actions_text === actions.join("\n") &&
-    existing.user_text === (userText || existing.user_text);
-  if (unchanged) return { slotID: id, queued: false };
+  const usedIDs = used.filter((noteID): noteID is string => typeof noteID === "string");
   const payload = JSON.stringify({ slotID: id });
+
+  store.tx(() => {
+    touchSessionTurn(store, input.sessionID, ts);
+    markNotesUsed(store, usedIDs, ts);
+    if (checklistIDs.length) {
+      recordApplication(store, checklistIDs);
+      recordOutcome(store, project.id, checklistIDs, Boolean(input.failed));
+    }
+    store.run("UPDATE slots SET end_hash = ?, updated_at = ? WHERE id = ?", [endHash, ts, id]);
+  });
+
+  // Debounced idempotent refresh: catches shell/bash edits too, without creating commits when nothing changed.
+  maybeScheduleMapRefresh(store, config, project.id);
+  maybeScheduleSnapshotRefresh(store, project.id, config);
+
   const pending = store.get<{ id: string }>(
     "SELECT id FROM jobs WHERE kind = 'extract_turn' AND state IN ('pendente', 'rodando') AND payload = ? LIMIT 1",
     [payload],
   );
   if (!pending) store.enqueue({ kind: "extract_turn", projectID: project.id, sessionID: input.sessionID, payload: { slotID: id } });
-  return { slotID: id, queued: !pending };
+  return { slotID: id, queued: !pending, idempotent: false };
 }
 
 export interface AttentionInput {
@@ -272,7 +357,7 @@ export function attention(
 ): { ids: string[]; text: string } {
   const project = ensureProject(store, input.project);
   ensureSession(store, { sessionID: input.sessionID, projectID: project.id, directory: project.directory });
-  const hits = reflex(store, project.id, input.query).notes.slice(0, 5);
+  const hits = reflex(store, project.id, input.query, config.embeddings.mode === "hash").notes.slice(0, 5);
   const ids = hits.map((hit) => hit.note.id);
   store.run(
     "INSERT INTO trigger_events(id, project_id, session_id, ts, signal, query, action, outcome, note_ids, created_at) VALUES(?, ?, ?, ?, ?, ?, 'injete', 'pendente', ?, ?)",

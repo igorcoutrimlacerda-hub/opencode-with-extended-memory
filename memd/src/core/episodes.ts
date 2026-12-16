@@ -1,6 +1,7 @@
 import type { EpisodeRow, SlotRow, Store } from "../db.ts";
 import { clip, jaccard, normalizeWs, now, randomId } from "../util.ts";
 import { candidateFromEpisode } from "./checklist.ts";
+import { recordLedgerEvent } from "../ledger-events.ts";
 import { parseTools, toolText } from "./verify.ts";
 import type { EpisodeLesson } from "./types.ts";
 
@@ -71,6 +72,14 @@ export function segmentEpisodes(store: Store, projectID: string, maxSlots = 200)
       `UPDATE slots SET consolidated = 1 WHERE id IN (${group.map(() => "?").join(",")})`,
       group.map((slot) => slot.id),
     );
+    recordLedgerEvent(store, {
+      projectID,
+      sessionID: first.session_id,
+      kind: "episode.created",
+      entityType: "episode",
+      entityID: id,
+      payload: { episodeID: id, goal, outcome, slots: group.length },
+    });
     created++;
   }
   return created;
@@ -167,5 +176,13 @@ export function applyEpisodeLesson(
       ]);
     }
   }
+  recordLedgerEvent(store, {
+    projectID: episode.project_id,
+    sessionID: episode.session_id,
+    kind: "episode.consolidated",
+    entityType: "episode",
+    entityID: episodeID,
+    payload: { episodeID, lesson: lesson.lesson ?? null, checklist: checklistID ?? null },
+  });
   return { updated: true, checklist: checklistID };
 }

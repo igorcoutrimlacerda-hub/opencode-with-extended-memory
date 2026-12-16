@@ -3,6 +3,8 @@ import { join } from "node:path";
 import { loadConfig } from "./config.ts";
 import { openDb } from "./db.ts";
 import { createApi } from "./http.ts";
+import { reembedNotes } from "./core/embeddings.ts";
+import { resetLLMStateIfChanged } from "./llm.ts";
 import { Worker } from "./jobs.ts";
 import { ensureDir, memdHome, now, writeJsonAtomic } from "./util.ts";
 import { sleepProject } from "./guide.ts";
@@ -54,6 +56,8 @@ async function main(): Promise<void> {
   ensureDir(memdHome());
 
   const store = openDb(config.db);
+  reembedNotes(store, config.embeddings.mode, config.embeddings.dim);
+  resetLLMStateIfChanged(store, config);
 
   if (args.check) {
     const service = readService();
@@ -89,6 +93,8 @@ async function main(): Promise<void> {
     process.exit(3);
   }
   if (existsSync(serviceFile()) && !pidAlive(readService()?.pid)) rmSync(serviceFile(), { force: true });
+
+  store.run("UPDATE jobs SET state = 'pendente', run_after = ?, updated_at = ? WHERE state = 'rodando'", [now(), now()]);
 
   const worker = args.noWorker ? undefined : new Worker(store, config);
   worker?.start();

@@ -109,7 +109,7 @@ describe("plugin memoria-estendida", () => {
   const projectDir = join(home, "projeto");
   const port = 7800 + Math.floor(Math.random() * 100);
   const tokenFile = join(home, "token");
-  const session = { id: "ses_plugin_test", title: "teste", location: { directory: projectDir } };
+  const session = { id: "ses_plugin_test", title: "teste", agent: "software-engineer", location: { directory: projectDir } };
   let fake: FakeCtx;
   let cleanup: (() => Promise<void> | void) | undefined;
   let base: string;
@@ -192,13 +192,21 @@ describe("plugin memoria-estendida", () => {
   test("registra hooks, ferramentas e comandos", () => {
     expect(fake.hooks.has("context")).toBe(true);
     expect(fake.hooks.has("experimental.idle")).toBe(true);
+    expect(fake.hooks.has("compaction")).toBe(true);
     expect(fake.hooks.has("tool.execute.after")).toBe(true);
     expect([...fake.tools.keys()].sort()).toEqual([
       "memory_board",
+      "memory_focus",
       "memory_forget",
+      "memory_map",
+      "memory_metacognition",
+      "memory_plan",
       "memory_remember",
       "memory_search",
+      "memory_snapshot",
+      "memory_specialization",
       "memory_status",
+      "memory_strategy",
       "memory_task",
     ]);
     expect(fake.commands.has("memoria")).toBe(true);
@@ -278,10 +286,16 @@ describe("plugin memoria-estendida", () => {
   }, 20_000);
 
   test("ferramentas funcionam com o daemon real", async () => {
-    const context = { sessionID: session.id, agent: "build", messageID: "msg", id: "call" };
+    const context = { sessionID: session.id, agent: "software-engineer", messageID: "msg", id: "call" };
     const remember = fake.tools.get("memory_remember")!;
     const saved = await remember.execute({ text: "Nunca comite node_modules nem .memd" }, context);
     expect(String(saved.content)).toContain("Nota registrada");
+    const denied = await remember.execute(
+      { text: "Tentativa de escrita por subagente" },
+      { ...context, agent: "builder" },
+    );
+    expect(String(denied.content)).toContain("Software Engineer");
+    expect(String(denied.content)).not.toContain("Nota registrada");
 
     const search = fake.tools.get("memory_search")!;
     const found = await search.execute({ query: "node_modules" }, context);
@@ -305,5 +319,26 @@ describe("plugin memoria-estendida", () => {
     const status = fake.tools.get("memory_status")!;
     const info = await status.execute({ verbose: true }, context);
     expect(String(info.content)).toContain("Notas:");
+
+    const plan = fake.tools.get("memory_plan")!;
+    const createdPlan = await plan.execute(
+      {
+        action: "create",
+        title: "Plano de teste do plugin",
+        goal: "Validar memory_plan via daemon",
+        acceptance: "plano criado e listado",
+        steps: [{ title: "Primeira etapa", acceptance: "ok" }, { title: "Segunda etapa" }],
+      },
+      context,
+    );
+    expect(String(createdPlan.content)).toContain("Plano criado");
+    const listedPlans = await plan.execute({ action: "list" }, context);
+    expect(String(listedPlans.content)).toContain("Plano de teste do plugin");
+
+    const map = fake.tools.get("memory_map")!;
+    const refreshed = await map.execute({ action: "refresh" }, context);
+    expect(String(refreshed.content)).toContain("Mapa atualizado");
+    const mapInfo = await map.execute({ action: "get" }, context);
+    expect(String(mapInfo.content)).toContain("Mapa do projeto");
   }, 25_000);
 });

@@ -1,15 +1,33 @@
 import type { NoteRow, ProjectRow, SlotRow, Store } from "../db.ts";
-import { jaccard, normalizeWs, now, redact, randomId } from "../util.ts";
+import { jaccard, normalizeWs, now, redact, randomId, sha1 } from "../util.ts";
 import { ensureEmbedding, removeEmbedding } from "./embeddings.ts";
 import { invalidateStable } from "./projects.ts";
+import { recordLedgerEvent } from "../ledger-events.ts";
+import { maybeScheduleSnapshotRefresh } from "../snapshot-scheduler.ts";
 import { searchNotes } from "./search.ts";
 import type { EvidenceType, NoteProposal, NoteStatus, NoteType, Scope } from "./types.ts";
 import { NOTE_TYPES } from "./types.ts";
-import { classifyStatus, existingFiles, inferTypeFromText, locateEvidence, stripMemoryPrefix } from "./verify.ts";
+import { authorityOf, classifyStatus, existingFiles, inferTypeFromText, locateEvidence, stripMemoryPrefix, supportCheck } from "./verify.ts";
+import { sensitiveContentReason } from "./confidentiality.ts";
 
 export interface EmbeddingOptions {
-  mode: "off" | "hash";
+  mode: "off" | "hash" | "semantic-local";
   dim: number;
+}
+
+const NUMBER_UNIT_RE = /\b\d+(?:[.,]\d+)?\s*(?:%|por\s*cento|dias?|horas?|minutos?|segundos?|semanas?|meses?|anos?|vezes?)?/gi;
+const NEGATION_RE = /\b(n[aã]o|nunca|jamais|evite|sem|proibido)\b/i;
+
+function valueTokens(text: string): string[] {
+  const matches = text.match(NUMBER_UNIT_RE) ?? [];
+  return [...new Set(matches.map((item) => normalizeWs(item.toLowerCase()).replace(/,/g, ".").replace(/\s+/g, "")))].sort();
+}
+
+/** Valores/unidades, polaridade e negação precisam coincidir para tratar duas notas como duplicatas. */
+export function semanticSignatureCompatible(a: string, b: string): boolean {
+  if (valueTokens(a).join("|") !== valueTokens(b).join("|")) return false;
+  if (NEGATION_RE.test(a) !== NEGATION_RE.test(b)) return false;
+  return true;
 }
 
 export interface SaveOptions {
@@ -93,6 +111,13 @@ export function saveVerifiedNote(
 ): SaveResult {
   const statement = normalizeWs(redact(proposal.statement)).slice(0, options.maxStatement ?? 300);
   if (statement.length < 6) return { rejected: "afirmacao_curta" };
+  if ((options.source ?? "extrator") !== "usuario") {
+    const forgotten = store.get<{ statement_hash: string }>(
+      "SELECT statement_hash FROM forgotten_notes WHERE project_id = ? AND statement_hash = ?",
+      [project.id, sha1(normalizeWs(statement).toLowerCase())],
+    );
+    if (forgotten) return { rejected: "nota_esquecida" };
+  }
   const evidence = normalizeWs(redact(proposal.evidence)).slice(0, 600);
   const location = locateEvidence(slot, proposal.evidence);
   if (!location.ok) return { rejected: location.reason ?? "evidencia_invalida" };
@@ -101,27 +126,69 @@ export function saveVerifiedNote(
     proposal.type && NOTE_TYPES.includes(proposal.type) ? proposal.type : inferTypeFromText(statement);
   const scope: Scope =
     proposal.scope === "global" ? (options.allowScopeGlobal === false ? "projeto" : "global") : "projeto";
-  const status = options.forceStatus ?? classifyStatus(type, location.evidenceType);
+  if (scope === "global" && sensitiveContentReason(`${statement}\n${proposal.evidence ?? ""}\n${proposal.conditions ?? ""}`)) {
+    return { rejected: "conteudo_sensivel_global" };
+  }
+  const support = supportCheck(statement, slot);
+  const authority = authorityOf(location.evidenceType);
+  const VALID_ROLES = new Set(["software-engineer", "planner", "builder"]);
+  const proposedRoles = Array.isArray(proposal.roles) ? proposal.roles.filter((role) => VALID_ROLES.has(role)) : [];
+  const defaultRoles: string[] =
+    proposedRoles.length > 0
+      ? [...new Set(proposedRoles)]
+      : type === "comando"
+        ? ["builder"]
+        : type === "decisao" || type === "licao"
+          ? ["software-engineer", "planner"]
+          : [];
+  const agentRoles = JSON.stringify(defaultRoles);
+  let replacedNote: NoteRow | undefined;
+  if (proposal.replaces) {
+    const old = store.get<NoteRow>("SELECT * FROM notes WHERE id = ? AND project_id = ?", [proposal.replaces, project.id]);
+    if (!old || old.valid !== 1) return { rejected: "nota_substituida_invalida" };
+    replacedNote = old;
+  }
+  let status: NoteStatus = options.forceStatus ?? classifyStatus(type, location.evidenceType);
+  if (!support.ok) status = "hipotese";
+  const validation = support.support;
   const files = existingFiles(project.directory, proposal.files ?? []);
 
   const candidates = store.all<NoteRow>(
-    "SELECT * FROM notes WHERE project_id = ? AND valid = 1 AND type = ? ORDER BY updated_at DESC LIMIT 200",
-    [project.id, type],
+    "SELECT * FROM notes WHERE project_id = ? AND valid = 1 AND type = ? AND scope = ? ORDER BY updated_at DESC LIMIT 200",
+    [project.id, type, scope],
   );
-  const duplicate = candidates.find(
-    (candidate) =>
-      normalizeWs(candidate.statement).toLowerCase() === statement.toLowerCase() || jaccard(candidate.statement, statement) >= 0.82,
-  );
+  const normalizedStatement = normalizeWs(statement).toLowerCase();
+  const similar = replacedNote
+    ? []
+    : candidates.filter(
+        (candidate) =>
+          normalizeWs(candidate.statement).toLowerCase() === normalizedStatement ||
+          jaccard(candidate.statement, statement) >= 0.82,
+      );
+  const duplicate = similar.find((candidate) => semanticSignatureCompatible(candidate.statement, statement));
+  const conflicts = similar.filter((candidate) => !semanticSignatureCompatible(candidate.statement, statement));
+  if (conflicts.length > 0) status = "contestada";
 
   const ts = now();
-  if (duplicate) {
+  if (duplicate && conflicts.length === 0) {
     const independent = independentConfirmations(store, duplicate, slot.id, location.evidenceType);
     const confirmed = duplicate.status === "confirmada" || (duplicate.status === "hipotese" && independent);
     const nextStatus: NoteStatus = confirmed ? "confirmada" : "hipotese";
+    const mergedRoles = (() => {
+      try {
+        const parsed = JSON.parse(duplicate.agent_roles || "[]") as unknown;
+        return new Set([
+          ...(Array.isArray(parsed) ? parsed.filter((role): role is string => typeof role === "string") : []),
+          ...defaultRoles,
+        ]);
+      } catch {
+        return new Set(defaultRoles);
+      }
+    })();
     store.run(
       `UPDATE notes SET times_seen = times_seen + 1, confirmations = confirmations + ?,
-                        status = ?, updated_at = ?, importance = ? WHERE id = ?`,
-      [independent ? 1 : 0, nextStatus, ts, 0, duplicate.id],
+                        status = ?, updated_at = ?, importance = ?, agent_roles = ? WHERE id = ?`,
+      [independent ? 1 : 0, nextStatus, ts, 0, JSON.stringify([...mergedRoles]), duplicate.id],
     );
     addSource(store, duplicate.id, slot.id, "confirmacao", location.evidenceType);
     for (const file of files) {
@@ -134,15 +201,25 @@ export function saveVerifiedNote(
     const updated = store.get<NoteRow>("SELECT * FROM notes WHERE id = ?", [duplicate.id])!;
     recalcImportance(store, updated);
     ensureEmbedding(store, store.get<NoteRow>("SELECT * FROM notes WHERE id = ?", [duplicate.id])!, embedding.mode, embedding.dim);
-    invalidateStable(store, project.id);
-    return { note: store.get<NoteRow>("SELECT * FROM notes WHERE id = ?", [duplicate.id])!, duplicate: true };
+    if ((options.source ?? "extrator") === "usuario") invalidateStable(store, project.id);
+    const reinforced = store.get<NoteRow>("SELECT * FROM notes WHERE id = ?", [duplicate.id])!;
+    recordLedgerEvent(store, {
+      projectID: project.id,
+      sessionID: slot.session_id,
+      kind: "note.updated",
+      entityType: "note",
+      entityID: reinforced.id,
+      payload: { noteID: reinforced.id, duplicate: true, statement: reinforced.statement, type: reinforced.type, status: reinforced.status },
+    });
+    maybeScheduleSnapshotRefresh(store, project.id);
+    return { note: reinforced, duplicate: true };
   }
 
   const id = randomId("note");
   store.run(
     `INSERT INTO notes(id, project_id, scope, type, statement, status, evidence, evidence_type, evidence_slot,
-                       confirmations, times_seen, importance, valid, source, conditions, created_at, updated_at)
-     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, 1, ?, ?, ?, ?)`,
+                       confirmations, times_seen, importance, valid, source, conditions, authority, validation, agent_roles, created_at, updated_at)
+     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, 1, ?, ?, ?, ?, ?, ?, ?)`,
     [
       id,
       project.id,
@@ -171,6 +248,11 @@ export function saveVerifiedNote(
         replaced_by: null,
         source: options.source ?? "extrator",
         conditions: proposal.conditions ?? null,
+        authority,
+        validation,
+        valid_until: null,
+        archived: 0,
+        agent_roles: agentRoles,
         created_at: ts,
         updated_at: ts,
         last_used_at: null,
@@ -178,6 +260,9 @@ export function saveVerifiedNote(
       }),
       options.source ?? "extrator",
       proposal.conditions ? normalizeWs(proposal.conditions).slice(0, 300) : null,
+      authority,
+      validation,
+      agentRoles,
       ts,
       ts,
     ],
@@ -187,10 +272,33 @@ export function saveVerifiedNote(
     store.run("INSERT OR IGNORE INTO note_files(note_id, path, commit_sha) VALUES(?, ?, ?)", [id, file, slot.commit_sha]);
   }
   const created = store.get<NoteRow>("SELECT * FROM notes WHERE id = ?", [id])!;
+  if (conflicts.length > 0) {
+    for (const conflict of conflicts) {
+      store.run("UPDATE notes SET status = 'contestada', updated_at = ? WHERE id = ?", [ts, conflict.id]);
+      recordLedgerEvent(store, {
+        projectID: project.id,
+        sessionID: slot.session_id,
+        kind: "note.contested",
+        entityType: "note",
+        entityID: conflict.id,
+        payload: { noteID: conflict.id, conflictingNoteID: created.id, reason: "valores_ou_polaridade_incompativeis" },
+      });
+    }
+    invalidateStable(store, project.id);
+  }
   store.indexNote(created);
   ensureEmbedding(store, created, embedding.mode, embedding.dim);
+  recordLedgerEvent(store, {
+    projectID: project.id,
+    sessionID: slot.session_id,
+    kind: "note.created",
+    entityType: "note",
+    entityID: created.id,
+    payload: { noteID: created.id, statement: created.statement, type: created.type, status: created.status, scope: created.scope, source: created.source },
+  });
   if (proposal.replaces) replaceNote(store, proposal.replaces, id);
-  invalidateStable(store, project.id);
+  if ((options.source ?? "extrator") === "usuario") invalidateStable(store, project.id);
+  maybeScheduleSnapshotRefresh(store, project.id);
   return { note: created };
 }
 
@@ -200,6 +308,13 @@ export function replaceNote(store: Store, oldID: string, newID: string): boolean
   store.run("UPDATE notes SET valid = 0, replaced_by = ?, updated_at = ? WHERE id = ?", [newID, now(), oldID]);
   const project = store.get<ProjectRow>("SELECT * FROM projects WHERE id = ?", [old.project_id]);
   if (project) invalidateStable(store, project.id);
+  recordLedgerEvent(store, {
+    projectID: old.project_id,
+    kind: "note.replaced",
+    entityType: "note",
+    entityID: oldID,
+    payload: { noteID: oldID, replacedBy: newID },
+  });
   return true;
 }
 
@@ -208,20 +323,22 @@ export function saveExplicit(
   project: ProjectRow,
   slot: SlotRow,
   statement: string,
-  hint?: { type?: NoteType; scope?: Scope },
+  hint?: { type?: NoteType; scope?: Scope; roles?: string[] },
   embedding: EmbeddingOptions = { mode: "hash", dim: 512 },
 ): SaveResult {
   const clean = stripMemoryPrefix(normalizeWs(statement));
   if (!clean) return { rejected: "vazio" };
   const type = hint?.type ?? inferTypeFromText(clean);
-  const scope: Scope =
-    hint?.scope ?? (/\b(todos os projetos|em qualquer projeto|sempre|globalmente)\b/i.test(clean) ? "global" : "projeto");
+  const explicitGlobal = /\b(todos os projetos|em qualquer projeto|em todos os projetos|globalmente)\b/i.test(clean);
+  const explicitProject = /\b(neste projeto|deste projeto|neste reposit[oó]rio|para este projeto|aqui)\b/i.test(clean);
+  if (!hint?.scope && explicitGlobal && explicitProject) return { rejected: "escopo_ambiguo" };
+  const scope: Scope = hint?.scope ?? (explicitGlobal ? "global" : "projeto");
   const evidence = normalizeWs(slot.user_text).includes(clean) ? clean : normalizeWs(slot.user_text).slice(0, 400);
   return saveVerifiedNote(
     store,
     project,
     slot,
-    { statement: clean, type, scope, evidence, files: [] },
+    { statement: clean, type, scope, evidence, files: [], roles: hint?.roles },
     { source: "usuario", forceStatus: type === "licao" ? "hipotese" : "confirmada", allowScopeGlobal: true },
     embedding,
   );
@@ -256,14 +373,36 @@ export function forgetNotes(
 ): ForgetResult {
   const notes: NoteRow[] = [];
   let slotsDeleted = 0;
+  const affectedProjects = new Set<string>([projectID]);
   for (const id of noteIDs) {
-    const note = store.get<NoteRow>("SELECT * FROM notes WHERE id = ?", [id]);
+    const note = store.get<NoteRow>("SELECT * FROM notes WHERE id = ? AND (project_id = ? OR scope = 'global')", [id, projectID]);
     if (!note) continue;
     notes.push(note);
+    affectedProjects.add(note.project_id);
+    if (note.scope === "global") {
+      for (const row of store.all<{ id: string }>("SELECT id FROM projects")) affectedProjects.add(row.id);
+    }
     const sources = sourcesOf(store, id);
     store.run("DELETE FROM note_sources WHERE note_id = ?", [id]);
     store.run("DELETE FROM note_files WHERE note_id = ?", [id]);
+    store.run("DELETE FROM note_aliases WHERE note_id = ?", [id]);
     store.run("DELETE FROM notes WHERE id = ?", [id]);
+    const hash = sha1(normalizeWs(note.statement).toLowerCase());
+    for (const project of affectedProjects) {
+      store.run("INSERT OR IGNORE INTO forgotten_notes(project_id, statement_hash, statement, created_at) VALUES(?, ?, ?, ?)", [
+        project,
+        hash,
+        note.statement,
+        now(),
+      ]);
+    }
+    recordLedgerEvent(store, {
+      projectID: note.project_id,
+      kind: "note.forgotten",
+      entityType: "note",
+      entityID: note.id,
+      payload: { noteID: note.id, statement: note.statement, type: note.type, status: note.status, scope: note.scope },
+    });
     store.unindexNote(id);
     removeEmbedding(store, id);
     store.run("UPDATE notes SET replaced_by = NULL WHERE replaced_by = ?", [id]);
@@ -281,9 +420,105 @@ export function forgetNotes(
       }
     }
   }
-  store.run("DELETE FROM whiteboard WHERE project_id = ?", [projectID]);
-  invalidateStable(store, projectID);
+  for (const project of affectedProjects) invalidateStable(store, project);
+  maybeScheduleSnapshotRefresh(store, projectID);
   return { preview: false, notes, deleted: notes.length, slotsDeleted };
+}
+
+export function purgeNotes(store: Store, projectID: string, noteIDs: string[]): { purged: number; notes: NoteRow[] } {
+  const notes = noteIDs
+    .map((id) => store.get<NoteRow>("SELECT * FROM notes WHERE id = ? AND project_id = ?", [id, projectID]))
+    .filter((note): note is NoteRow => Boolean(note));
+  if (notes.length === 0) return { purged: 0, notes: [] };
+  const ids = new Set(notes.map((note) => note.id));
+  for (const row of store.all<{ id: string; note_ids: string }>("SELECT id, note_ids FROM plan_steps WHERE project_id = ?", [projectID])) {
+    const current = (() => {
+      try {
+        const parsed = JSON.parse(row.note_ids) as unknown;
+        return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === "string") : [];
+      } catch {
+        return [];
+      }
+    })();
+    if (!current.some((id) => ids.has(id))) continue;
+    store.run("UPDATE plan_steps SET note_ids = ?, updated_at = ? WHERE id = ?", [
+      JSON.stringify(current.filter((id) => !ids.has(id))),
+      now(),
+      row.id,
+    ]);
+  }
+  forgetNotes(store, projectID, notes.map((note) => note.id));
+  for (const note of notes) {
+    store.run("DELETE FROM forgotten_notes WHERE project_id = ? AND statement_hash = ?", [
+      projectID,
+      sha1(normalizeWs(note.statement).toLowerCase()),
+    ]);
+    store.run("DELETE FROM discard_log WHERE project_id = ? AND payload LIKE ?", [projectID, `%${note.id}%`]);
+  }
+  maybeScheduleSnapshotRefresh(store, projectID);
+  return { purged: notes.length, notes };
+}
+
+export function archiveNotes(store: Store, projectID: string, noteIDs: string[]): { archived: number; notes: NoteRow[] } {
+  const notes: NoteRow[] = [];
+  const ts = now();
+  for (const id of noteIDs) {
+    const note = store.get<NoteRow>("SELECT * FROM notes WHERE id = ? AND project_id = ? AND valid = 1", [id, projectID]);
+    if (!note) continue;
+    store.run("UPDATE notes SET valid = 0, archived = 1, updated_at = ? WHERE id = ?", [ts, id]);
+    store.unindexNote(id);
+    removeEmbedding(store, id);
+    notes.push({ ...note, valid: 0, archived: 1, updated_at: ts });
+    recordLedgerEvent(store, {
+      projectID,
+      kind: "note.archived",
+      entityType: "note",
+      entityID: id,
+      payload: { noteID: id, statement: note.statement },
+    });
+  }
+  if (notes.length) {
+    invalidateStable(store, projectID);
+    maybeScheduleSnapshotRefresh(store, projectID);
+  }
+  return { archived: notes.length, notes };
+}
+
+export function restoreNotes(
+  store: Store,
+  projectID: string,
+  noteIDs: string[],
+  embedding: EmbeddingOptions = { mode: "hash", dim: 512 },
+): { restored: number; notes: NoteRow[] } {
+  const notes: NoteRow[] = [];
+  const ts = now();
+  for (const id of noteIDs) {
+    const note = store.get<NoteRow>(
+      "SELECT * FROM notes WHERE id = ? AND project_id = ? AND valid = 0 AND archived = 1 AND replaced_by IS NULL",
+      [id, projectID],
+    );
+    if (!note) continue;
+    const hash = sha1(normalizeWs(note.statement).toLowerCase());
+    // Restauração explícita remove o marcador de esquecimento; sync automático continua bloqueado sem esta ação.
+    store.run("DELETE FROM forgotten_notes WHERE project_id = ? AND statement_hash = ?", [projectID, hash]);
+    store.run("UPDATE notes SET valid = 1, archived = 0, updated_at = ? WHERE id = ?", [ts, id]);
+    const restored = store.get<NoteRow>("SELECT * FROM notes WHERE id = ?", [id])!;
+    store.indexNote(restored);
+    ensureEmbedding(store, restored, embedding.mode, embedding.dim);
+    notes.push(restored);
+    recordLedgerEvent(store, {
+      projectID,
+      kind: "note.restored",
+      entityType: "note",
+      entityID: id,
+      payload: { noteID: id, statement: restored.statement, intentional: true },
+    });
+  }
+  if (notes.length) {
+    invalidateStable(store, projectID);
+    maybeScheduleSnapshotRefresh(store, projectID);
+  }
+  return { restored: notes.length, notes };
 }
 
 export function mergeDuplicateNotes(store: Store, projectID: string): number {
@@ -298,8 +533,9 @@ export function mergeDuplicateNotes(store: Store, projectID: string): number {
     if (dead.has(a.id)) continue;
     for (let j = i + 1; j < notes.length; j++) {
       const b = notes[j]!;
-      if (dead.has(b.id) || a.type !== b.type) continue;
+      if (dead.has(b.id) || a.type !== b.type || a.scope !== b.scope) continue;
       if (jaccard(a.statement, b.statement) < 0.85) continue;
+      if (!semanticSignatureCompatible(a.statement, b.statement)) continue;
       const winner = a.status === "confirmada" && b.status !== "confirmada" ? a : b.status === "confirmada" ? b : a;
       const loser = winner.id === a.id ? b : a;
       store.run(
@@ -314,6 +550,13 @@ export function mergeDuplicateNotes(store: Store, projectID: string): number {
         store.run("INSERT OR IGNORE INTO note_files(note_id, path, commit_sha) VALUES(?, ?, ?)", [winner.id, file.path, file.commit_sha]);
       }
       store.run("UPDATE notes SET valid = 0, replaced_by = ?, updated_at = ? WHERE id = ?", [winner.id, now(), loser.id]);
+      recordLedgerEvent(store, {
+        projectID,
+        kind: "note.merged",
+        entityType: "note",
+        entityID: winner.id,
+        payload: { winnerID: winner.id, loserID: loser.id },
+      });
       dead.add(loser.id);
       merged++;
     }

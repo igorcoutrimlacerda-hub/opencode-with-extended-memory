@@ -1,19 +1,77 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { Config } from "./config.ts";
+// Config is also used by projectRepoDirForResponse helper below.
 import type { NoteRow, ProjectRow, SessionRow, SlotRow, Store } from "./db.ts";
-import { ensureToken, gitInfo, now, randomId, redact } from "./util.ts";
+import { ensureToken, estimateTokens, gitInfo, now, randomId, redact } from "./util.ts";
+import { auditSecurity, issueWriteCapability, verifyWriteCapability } from "./auth.ts";
 import { ensureProject, ensureSession, getProject } from "./core/projects.ts";
+import { embedNotesSemantic, ensureQueryEmbedding } from "./core/embeddings.ts";
+import { describeDataDestinations } from "./core/privacy.ts";
 import { startTurn, endTurn, attention } from "./core/turn.ts";
 import { inject, workingState } from "./core/inject.ts";
 import { listEpisodes, applyEpisodeLesson } from "./core/episodes.ts";
 import { listChecklist, approveChecklist, retireChecklist } from "./core/checklist.ts";
-import { exportMarkdown, findForgetCandidates, forgetNotes, saveExplicit } from "./core/notes.ts";
+import { archiveNotes, exportMarkdown, findForgetCandidates, forgetNotes, purgeNotes, restoreNotes, saveExplicit } from "./core/notes.ts";
 import { searchNotes, searchSlots } from "./core/search.ts";
 import { openTasks, updateTask, upsertTask } from "./core/tasks.ts";
 import { getBoard, putBoard, clearBoard } from "./core/whiteboard.ts";
 import { revalidateProject } from "./core/revalidate.ts";
+import { addPlanStep, createPlan, getPlan, listPlans, nextPlanStep, recordPlanResult, setPlanCheckpoint, updatePlan, updatePlanStep } from "./core/plans.ts";
 import { generateGuide, sleepProject } from "./guide.ts";
+import { flushProjectLedger, resetProjectLedger, restoreFromLedger, syncFromGit } from "./ledger.ts";
+import { recordLedgerEvent } from "./ledger-events.ts";
+import { getModuleMap, getProjectMap, listModuleMaps, refreshProjectMap } from "./maps.ts";
+import { retrieveMultiRag } from "./rag/orchestrator.ts";
+import { agentContext, normalizeAgentRole } from "./agents.ts";
+import { demoteSpecialization, listSpecializations, promoteSpecialization, specializationCandidates } from "./core/specializations.ts";
+import {
+  acquirePlanLease,
+  releasePlanLease,
+  recordToolEvidence,
+  startPlanStep,
+  verifyStepAcceptance,
+} from "./core/orchestration.ts";
+import { listRagChannelStats } from "./rag/telemetry.ts";
+import { indexProjectRag } from "./indexing/indexer.ts";
+import { graphStats, rebuildProjectGraph } from "./graph.ts";
+import { auxUsageToday, llmBlocked, llmProviderName } from "./llm.ts";
+import { maybeEnqueueAliasJob } from "./semantic.ts";
+import { buildProjectSnapshot, getLatestSnapshot, getModuleSnapshot, renderSnapshotMarkdown } from "./snapshot.ts";
+import { buildMetacognitionReport, renderMetacognitionText } from "./metacognition.ts";
+import {
+  ackAttentionSignal,
+  exploreAttention,
+  getAttentionCalibration,
+  getAttentionState,
+  listAttentionSignals,
+  scanAttentionSignals,
+  listAttentionCandidates,
+  listAttentionDecisions,
+  listTaskSnapshots,
+  observeAttention,
+  reassessAttention,
+  resumeAttention,
+  selectAttention,
+  suspendAttention,
+} from "./core/attention.ts";
+import { listMemoryOutcomes, listMemoryUtility } from "./core/outcomes.ts";
+import {
+  applyStrategyOutcome,
+  createStrategy,
+  listStrategies,
+  listStrategyTracking,
+  recommendStrategies,
+  retireStrategy,
+  selectStrategyForStep,
+  validateStrategy,
+} from "./core/strategies.ts";
+import { projectRepoDir } from "./ledger.ts";
+import { backupDatabase, verifyBackup } from "./core/backup.ts";
 import type { Worker } from "./jobs.ts";
+
+function projectRepoDirForResponse(config: Config, projectID: string): string {
+  return projectID ? projectRepoDir(config, projectID) : "";
+}
 
 export interface ApiContext {
   store: Store;
@@ -94,8 +152,34 @@ function resolveProject(store: Store, raw: unknown): ProjectRow | undefined {
   return undefined;
 }
 
+const READ_ONLY_POST_PATHS = new Set([
+  "/v1/inject",
+  "/v1/search",
+  "/v1/attention",
+  "/v1/compact",
+  "/v1/rag/retrieve",
+  "/v1/telemetry",
+  "/v1/capability/issue",
+  "/v1/evidence",
+  "/v1/plans/verify",
+  "/v1/backup",
+  "/v1/backup/verify",
+]);
+
+function requiresWriteCapability(method: string, path: string): boolean {
+  return method === "POST" && !READ_ONLY_POST_PATHS.has(path);
+}
+
 export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
   const token = ensureToken(ctx.config.tokenFile);
+  const refreshSnapshotNow = (projectID: string): void => {
+    if (!projectID || !ctx.config.snapshot?.enabled) return;
+    try {
+      buildProjectSnapshot(ctx.store, projectID);
+    } catch {
+      // snapshot é derivado; nunca deve derrubar a mutação principal
+    }
+  };
   return createServer(async (req, res) => {
     try {
       const url = parseUrl(req);
@@ -111,13 +195,63 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
       const method = req.method ?? "GET";
       const path = url.pathname;
 
+      if (method === "POST" && path === "/v1/capability/issue") {
+        const body = await readJson(req);
+        const result = issueWriteCapability({
+          sessionID: typeof body.sessionID === "string" ? body.sessionID : "",
+          agent: typeof body.agent === "string" ? body.agent : undefined,
+          projectID: typeof body.projectID === "string" ? body.projectID : undefined,
+          parentID: typeof body.parentID === "string" && body.parentID ? body.parentID : null,
+        });
+        if (!result.ok) {
+          auditSecurity(ctx.config, {
+            kind: "capability_denied",
+            error: result.error,
+            agent: body.agent ?? "",
+            sessionID: body.sessionID ?? "",
+          });
+          send(res, 403, { error: result.error });
+          return;
+        }
+        auditSecurity(ctx.config, {
+          kind: "capability_issued",
+          agent: body.agent,
+          sessionID: body.sessionID ?? "",
+          projectID: body.projectID ?? "",
+        });
+        send(res, 200, result);
+        return;
+      }
+
+      if (requiresWriteCapability(method, path)) {
+        const rawHeader = req.headers["x-memd-capability"];
+        const capability = verifyWriteCapability(typeof rawHeader === "string" ? rawHeader : undefined);
+        if (!capability) {
+          auditSecurity(ctx.config, {
+            kind: "write_denied",
+            method,
+            path,
+            agent: req.headers["x-memd-agent"] ?? "",
+          });
+          send(res, 403, { error: "escrita_nao_autorizada" });
+          return;
+        }
+      }
+
       if (method === "GET" && path === "/healthz") {
         send(res, 200, { ok: true, version: "0.3.0" });
         return;
       }
 
+      if (method === "GET" && path === "/v1/privacy") {
+        const projectID = url.searchParams.get("projectID") ?? undefined;
+        send(res, 200, describeDataDestinations(ctx.config, projectID));
+        return;
+      }
+
       if (method === "GET" && path === "/v1/status") {
-        const blocked = ctx.store.metaJson<{ until?: number; reason?: string }>("llm_state", {});
+        const blocked = llmBlocked(ctx.store, ctx.config);
+        const auxUsage = auxUsageToday(ctx.store, ctx.config);
         const counts = {
           projects: ctx.store.get<{ n: number }>("SELECT COUNT(*) AS n FROM projects")?.n ?? 0,
           sessions: ctx.store.get<{ n: number }>("SELECT COUNT(*) AS n FROM sessions")?.n ?? 0,
@@ -129,21 +263,95 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
           tasks: ctx.store.get<{ n: number }>("SELECT COUNT(*) AS n FROM tasks WHERE state = 'aberta'")?.n ?? 0,
           pendingJobs: ctx.store.get<{ n: number }>("SELECT COUNT(*) AS n FROM jobs WHERE state IN ('pendente','rodando')")?.n ?? 0,
         };
+        const tsNow = now();
+        const pendingLedger = ctx.store.get<{ n: number }>("SELECT COUNT(*) AS n FROM ledger_events WHERE status = 'pendente'")?.n ?? 0;
+        const oldestPendingLedger = ctx.store.get<{ ts: number }>("SELECT MIN(ts) AS ts FROM ledger_events WHERE status = 'pendente'");
+        const oldestPendingLedgerTs = typeof oldestPendingLedger?.ts === "number" ? oldestPendingLedger.ts : null;
+        const lastCommitRow = ctx.store.get<{ ts: number }>("SELECT ts FROM ledger_commits ORDER BY ts DESC LIMIT 1");
+        const lastProgressRow = ctx.store.get<{ ts: number }>("SELECT MAX(updated_at) AS ts FROM ledger_events WHERE status = 'commitado'");
+        const lastCommitTs = typeof lastCommitRow?.ts === "number" ? lastCommitRow.ts : null;
+        const lastProgressTs = typeof lastProgressRow?.ts === "number" ? lastProgressRow.ts : lastCommitTs;
         send(res, 200, {
           ok: true,
           version: "0.3.0",
           db: ctx.config.db,
           llm: {
             enabled: ctx.config.llm.enabled,
-            providerID: ctx.config.llm.providerID,
+            provider: ctx.config.llm.provider,
+            providerID: llmProviderName(ctx.config),
             modelID: ctx.config.llm.modelID,
-            blockedUntil: blocked.until && blocked.until > now() ? blocked.until : 0,
-            reason: blocked.reason ?? "",
+            blockedUntil: blocked.blocked ? blocked.until : 0,
+            reason: blocked.blocked ? blocked.reason : "",
+            budget: {
+              tokens: auxUsage.tokens,
+              tokenLimit: auxUsage.tokenLimit,
+              calls: auxUsage.calls,
+              callLimit: auxUsage.callLimit,
+              exceeded: auxUsage.exceeded,
+              until: auxUsage.until,
+            },
           },
           workerRunning: Boolean(ctx.worker),
           counts,
+          ledger: {
+            pendingEvents: pendingLedger,
+            oldestPendingAgeMs: oldestPendingLedgerTs === null ? null : Math.max(0, tsNow - oldestPendingLedgerTs),
+            lastCommitTs,
+            lastProgressTs,
+          },
           lastSleep: Number(ctx.store.metaGet("last_sleep") ?? 0) || null,
         });
+        return;
+      }
+
+      if (method === "POST" && path === "/v1/backup") {
+        const body = await readJson(req);
+        try {
+          const result = backupDatabase(ctx.store, ctx.config, {
+            destinationDir: typeof body.destinationDir === "string" && body.destinationDir ? body.destinationDir : undefined,
+            label: typeof body.label === "string" && body.label ? body.label : undefined,
+          });
+          send(res, 200, result);
+        } catch (err) {
+          send(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+        }
+        return;
+      }
+
+      if (method === "POST" && path === "/v1/backup/verify") {
+        const body = await readJson(req);
+        const backupPath = typeof body.backupPath === "string" ? body.backupPath : "";
+        if (!backupPath) return bad(res, "backupPath_obrigatorio");
+        const result = verifyBackup({
+          backupPath,
+          sourceDb: ctx.config.db,
+          projectID: typeof body.projectID === "string" && body.projectID ? body.projectID : undefined,
+          config: ctx.config,
+        });
+        send(res, 200, result);
+        return;
+      }
+
+      if (method === "POST" && path === "/v1/evidence") {
+        const body = await readJson(req);
+        let project = resolveProject(ctx.store, body.project);
+        if (!project && typeof body.projectID === "string" && body.projectID) {
+          project = ctx.store.get<ProjectRow>("SELECT * FROM projects WHERE id = ?", [body.projectID]);
+        }
+        if (!project) return bad(res, "project_invalido");
+        const saved = recordToolEvidence(ctx.store, {
+          projectID: project.id,
+          sessionID: typeof body.sessionID === "string" ? body.sessionID : undefined,
+          directory: typeof body.directory === "string" && body.directory ? body.directory : undefined,
+          workspaceID: typeof body.workspaceID === "string" && body.workspaceID ? body.workspaceID : undefined,
+          tool: typeof body.tool === "string" ? body.tool : undefined,
+          status: typeof body.status === "string" ? body.status : undefined,
+          input: body.input,
+          output: body.output,
+          branch: typeof body.branch === "string" ? body.branch : undefined,
+          commitSha: typeof body.commitSha === "string" ? body.commitSha : undefined,
+        });
+        send(res, 200, { ok: true, ...saved });
         return;
       }
 
@@ -151,6 +359,7 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
         const body = await readJson(req);
         const project = projectRef(body.project);
         if (!project) return bad(res, "project_invalido");
+        if (typeof body.text === "string") await ensureQueryEmbedding(ctx.store, ctx.config, body.text, projectRef(body.project)?.id);
         const result = startTurn(ctx.store, ctx.config, {
           project,
           sessionID: String(body.sessionID ?? ""),
@@ -194,6 +403,7 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
         if (!project) return bad(res, "project_invalido");
         const sessionID = String(body.sessionID ?? "");
         if (!sessionID) return bad(res, "session_invalido");
+        if (typeof body.query === "string") await ensureQueryEmbedding(ctx.store, ctx.config, body.query, project.id);
         const session = sessionOf(ctx.store, sessionID, project);
         const slotID = typeof body.slotID === "string" ? body.slotID : "";
         const slot = slotID ? ctx.store.get<SlotRow>("SELECT * FROM slots WHERE id = ?", [slotID]) : undefined;
@@ -214,6 +424,7 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
             includeHypotheses: true,
             includeGlobal: true,
             limit: 12,
+            hybrid: ctx.config.embeddings.mode !== "off" && body.hybrid !== false,
           }).map((hit) => hit.note.id);
         }
         const info = gitInfo(project.directory);
@@ -226,7 +437,10 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
             reflexNoteIDs,
             query,
             head: info.commit,
-            hybrid: ctx.config.embeddings.mode === "hash" && Boolean(body.hybrid),
+            hybrid: ctx.config.embeddings.mode !== "off" && body.hybrid !== false,
+            compact: body.compact === true,
+            agent: typeof body.agent === "string" ? body.agent : undefined,
+            forceSnapshot: body.forceSnapshot === true,
             attention: typeof body.attention === "string" ? body.attention : undefined,
           },
           ctx.config,
@@ -253,6 +467,7 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
         const body = await readJson(req);
         const projectID = String(body.projectID ?? "");
         const query = String(body.query ?? "");
+        await ensureQueryEmbedding(ctx.store, ctx.config, query, projectID);
         const hits = searchNotes(ctx.store, {
           projectID,
           query,
@@ -260,7 +475,7 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
           includeHypotheses: body.includeHypotheses !== false,
           includeGlobal: body.includeGlobal !== false,
           limit: typeof body.limit === "number" ? body.limit : 20,
-          hybrid: Boolean(body.hybrid),
+          hybrid: body.hybrid === true || (ctx.config.embeddings.mode !== "off" && body.hybrid !== false),
         });
         send(res, 200, {
           notes: hits.map((hit) => ({
@@ -328,10 +543,67 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
           project,
           slot,
           text,
-          { type: typeof body.type === "string" ? (body.type as never) : undefined, scope: body.scope === "global" ? "global" : undefined },
+          {
+            type: typeof body.type === "string" ? (body.type as never) : undefined,
+            scope: body.scope === "global" ? "global" : undefined,
+            roles: Array.isArray(body.roles) ? body.roles.filter((role): role is string => typeof role === "string") : undefined,
+          },
           ctx.config.embeddings,
         );
+        if (saved.note && body.scope === "agente") {
+          const promoted = promoteSpecialization(ctx.store, {
+            projectID: project.id,
+            noteID: saved.note.id,
+            scope: "agente",
+            reason: "memory_remember",
+            confirm: true,
+          });
+          if (!promoted.ok) return bad(res, promoted.error);
+          refreshSnapshotNow(project.id);
+          ctx.worker?.poke();
+          send(res, 200, { ...saved, specializations: promoted.specializations });
+          return;
+        }
+        if (saved.note) refreshSnapshotNow(project.id);
         send(res, 200, saved);
+        return;
+      }
+
+      if (method === "POST" && path === "/v1/notes/purge") {
+        const body = await readJson(req);
+        const projectID = String(body.projectID ?? "");
+        const ids = Array.isArray(body.noteIDs) ? (body.noteIDs as string[]) : [];
+        if (!projectID || ids.length === 0) return bad(res, "projectID_e_noteIDs_obrigatorios");
+        if (body.confirm !== true) return bad(res, "confirmacao_obrigatoria");
+        const purged = purgeNotes(ctx.store, projectID, ids);
+        const ledger = resetProjectLedger(ctx.store, ctx.config, projectID);
+        refreshSnapshotNow(projectID);
+        ctx.worker?.poke();
+        send(res, 200, { ...purged, ledger });
+        return;
+      }
+
+      if (method === "POST" && path === "/v1/notes/restore") {
+        const body = await readJson(req);
+        const projectID = String(body.projectID ?? "");
+        const ids = Array.isArray(body.noteIDs) ? (body.noteIDs as string[]) : [];
+        if (!projectID || ids.length === 0) return bad(res, "projectID_e_noteIDs_obrigatorios");
+        const result = restoreNotes(ctx.store, projectID, ids, ctx.config.embeddings);
+        refreshSnapshotNow(projectID);
+        ctx.worker?.poke();
+        send(res, 200, result);
+        return;
+      }
+
+      if (method === "POST" && path === "/v1/notes/archive") {
+        const body = await readJson(req);
+        const projectID = String(body.projectID ?? "");
+        const ids = Array.isArray(body.noteIDs) ? (body.noteIDs as string[]) : [];
+        if (!projectID || ids.length === 0) return bad(res, "projectID_e_noteIDs_obrigatorios");
+        const result = archiveNotes(ctx.store, projectID, ids);
+        refreshSnapshotNow(projectID);
+        ctx.worker?.poke();
+        send(res, 200, result);
         return;
       }
 
@@ -340,9 +612,12 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
         const projectID = String(body.projectID ?? "");
         const query = String(body.query ?? "");
         const noteIDs = Array.isArray(body.noteIDs) ? (body.noteIDs as string[]) : undefined;
+        if (body.confirm === true && (!noteIDs || noteIDs.length === 0)) return bad(res, "noteIDs_obrigatorios_para_confirmar");
         const candidates = noteIDs ?? findForgetCandidates(ctx.store, projectID, query, 10).map((note) => note.id);
         if (body.confirm === true) {
-          send(res, 200, forgetNotes(ctx.store, projectID, candidates, { removeTurns: Boolean(body.removeTurns) }));
+          const result = forgetNotes(ctx.store, projectID, noteIDs!, { removeTurns: Boolean(body.removeTurns) });
+          refreshSnapshotNow(projectID);
+          send(res, 200, result);
           return;
         }
         const preview = candidates
@@ -370,6 +645,7 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
             state: typeof body.state === "string" ? body.state : undefined,
             next_steps: typeof body.next_steps === "string" ? body.next_steps : undefined,
           });
+          refreshSnapshotNow(projectID);
           send(res, 200, { task: updated ?? null });
           return;
         }
@@ -381,6 +657,7 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
           next_steps: typeof body.next_steps === "string" ? body.next_steps : undefined,
           detail: typeof body.detail === "string" ? body.detail : undefined,
         });
+        refreshSnapshotNow(projectID);
         send(res, 200, { task });
         return;
       }
@@ -461,7 +738,21 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
 
       if (method === "POST" && path === "/v1/sleep/run") {
         const body = await readJson(req);
-        send(res, 200, sleepProject(ctx.store, ctx.config, String(body.projectID ?? "")));
+        const projectID = String(body.projectID ?? "");
+        const result = sleepProject(ctx.store, ctx.config, projectID);
+        refreshSnapshotNow(projectID);
+        ctx.worker?.poke();
+        send(res, 200, result);
+        return;
+      }
+
+      if (method === "POST" && path === "/v1/aliases/backfill") {
+        const body = await readJson(req);
+        const project = ctx.store.get<ProjectRow>("SELECT * FROM projects WHERE id = ?", [String(body.projectID ?? "")]);
+        if (!project) return bad(res, "projeto_inexistente");
+        const queued = maybeEnqueueAliasJob(ctx.store, ctx.config, project.id, body.force === true);
+        ctx.worker?.poke();
+        send(res, 200, { queued, force: body.force === true });
         return;
       }
 
@@ -476,6 +767,943 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
         send(res, 200, {
           text: workingState(ctx.store, String(body.projectID ?? ""), String(body.sessionID ?? "")),
         });
+        return;
+      }
+
+      if (method === "GET" && path === "/v1/plans") {
+        const projectID = url.searchParams.get("projectID") ?? "";
+        const planID = url.searchParams.get("planID") ?? "";
+        if (planID) {
+          const plan = getPlan(ctx.store, projectID, planID);
+          if (!plan) return send(res, 404, { error: "plano_inexistente" });
+          send(res, 200, { plan });
+          return;
+        }
+        send(res, 200, { plans: listPlans(ctx.store, projectID, url.searchParams.get("status") ?? undefined) });
+        return;
+      }
+
+      if (method === "POST" && path === "/v1/plans") {
+        const body = await readJson(req);
+        const project = resolveProject(ctx.store, body.project);
+        if (!project) return bad(res, "project_invalido");
+        try {
+          const plan = createPlan(ctx.store, {
+            projectID: project.id,
+            sessionID: typeof body.sessionID === "string" ? body.sessionID : null,
+            title: typeof body.title === "string" ? body.title : undefined,
+            goal: typeof body.goal === "string" ? body.goal : undefined,
+            scope: typeof body.scope === "string" ? body.scope : undefined,
+            acceptance: typeof body.acceptance === "string" ? body.acceptance : undefined,
+            risks: body.risks as string | string[] | undefined,
+            steps: Array.isArray(body.steps) ? (body.steps as never[]) : undefined,
+          });
+          refreshSnapshotNow(project.id);
+          ctx.worker?.poke();
+          send(res, 200, { plan });
+        } catch (error) {
+          bad(res, redact((error as Error).message).slice(0, 300));
+        }
+        return;
+      }
+
+      if (method === "POST" && path === "/v1/plans/update") {
+        const body = await readJson(req);
+        const projectID = String(body.projectID ?? "");
+        const planID = String(body.planID ?? "");
+        if (!projectID || !planID) return bad(res, "projectID_e_planID_obrigatorios");
+        const plan = updatePlan(ctx.store, projectID, planID, {
+          title: typeof body.title === "string" ? body.title : undefined,
+          goal: typeof body.goal === "string" ? body.goal : undefined,
+          scope: typeof body.scope === "string" ? body.scope : undefined,
+          acceptance: typeof body.acceptance === "string" ? body.acceptance : undefined,
+          status: typeof body.status === "string" ? (body.status as never) : undefined,
+          currentStepID: body.currentStepID === null ? null : typeof body.currentStepID === "string" ? body.currentStepID : undefined,
+          checkpoint: typeof body.checkpoint === "string" ? body.checkpoint : undefined,
+          risks: body.risks as string | string[] | undefined,
+        });
+        if (!plan) return send(res, 404, { error: "plano_inexistente" });
+        refreshSnapshotNow(projectID);
+        send(res, 200, { plan });
+        return;
+      }
+
+      if (method === "POST" && path === "/v1/plans/step") {
+        const body = await readJson(req);
+        const projectID = String(body.projectID ?? "");
+        const planID = String(body.planID ?? "");
+        if (!projectID || !planID) return bad(res, "projectID_e_planID_obrigatorios");
+        const source = body.step && typeof body.step === "object" ? (body.step as Record<string, unknown>) : body;
+        const stepID = typeof body.stepID === "string" ? body.stepID : typeof source.id === "string" ? source.id : "";
+        const input = {
+          title: typeof source.title === "string" ? source.title : undefined,
+          description: typeof source.description === "string" ? source.description : undefined,
+          status: typeof source.status === "string" ? (source.status as never) : undefined,
+          dependsOn: Array.isArray(source.dependsOn) ? (source.dependsOn as string[]) : undefined,
+          acceptance: typeof source.acceptance === "string" ? source.acceptance : undefined,
+          doneWhen: Array.isArray(source.doneWhen) ? (source.doneWhen as never[]) : undefined,
+          noteIDs: Array.isArray(source.noteIDs) ? (source.noteIDs as string[]) : undefined,
+          slotIDs: Array.isArray(source.slotIDs) ? (source.slotIDs as string[]) : undefined,
+          files: Array.isArray(source.files) ? (source.files as string[]) : undefined,
+          commitSha: source.commitSha === null || typeof source.commitSha === "string" ? (source.commitSha as string | null | undefined) : undefined,
+        };
+        try {
+          const plan = stepID
+            ? updatePlanStep(ctx.store, projectID, planID, stepID, input)
+            : addPlanStep(ctx.store, projectID, planID, input);
+          if (!plan) return send(res, 404, { error: "plano_ou_etapa_inexistente" });
+          refreshSnapshotNow(projectID);
+          send(res, 200, { plan });
+        } catch (error) {
+          bad(res, redact((error as Error).message).slice(0, 300));
+        }
+        return;
+      }
+
+      if (method === "POST" && path === "/v1/plans/checkpoint") {
+        const body = await readJson(req);
+        const projectID = String(body.projectID ?? "");
+        const planID = String(body.planID ?? "");
+        if (!projectID || !planID) return bad(res, "projectID_e_planID_obrigatorios");
+        const plan = setPlanCheckpoint(
+          ctx.store,
+          projectID,
+          planID,
+          String(body.checkpoint ?? ""),
+          body.currentStepID === null ? null : typeof body.currentStepID === "string" ? body.currentStepID : undefined,
+        );
+        if (!plan) return send(res, 404, { error: "plano_inexistente" });
+        refreshSnapshotNow(projectID);
+        send(res, 200, { plan });
+        return;
+      }
+
+      if (method === "POST" && path === "/v1/plans/verify") {
+        const body = await readJson(req);
+        const projectID = String(body.projectID ?? "");
+        const planID = String(body.planID ?? "");
+        const stepID = String(body.stepID ?? "");
+        if (!projectID || !planID || !stepID) return bad(res, "projectID_planID_stepID_obrigatorios");
+        const plan = getPlan(ctx.store, projectID, planID);
+        if (!plan || !plan.steps.some((step) => step.id === stepID)) {
+          return send(res, 404, { error: "plano_ou_etapa_inexistente" });
+        }
+        const result = verifyStepAcceptance(ctx.store, projectID, stepID, {
+          tests: body.tests && typeof body.tests === "object" ? (body.tests as never) : undefined,
+          evidence: body.evidence as string | string[] | undefined,
+          evidenceSlotIds: Array.isArray(body.evidenceSlotIds) ? (body.evidenceSlotIds as string[]) : undefined,
+          commitSha: typeof body.commitSha === "string" ? body.commitSha : undefined,
+          manualConfirmations: Array.isArray(body.manualConfirmations) ? (body.manualConfirmations as string[]) : undefined,
+        });
+        send(res, 200, result);
+        return;
+      }
+
+      if (method === "GET" && path === "/v1/strategies") {
+        const projectID = url.searchParams.get("projectID") ?? "";
+        if (!projectID) return bad(res, "projectID_obrigatorio");
+        const role = url.searchParams.get("role") ?? undefined;
+        const query = url.searchParams.get("query") ?? undefined;
+        const limit = Math.min(100, Math.max(1, Number(url.searchParams.get("limit") ?? 50) || 50));
+        send(res, 200, {
+          strategies: listStrategies(ctx.store, projectID, {
+            role,
+            status: url.searchParams.get("status") ?? undefined,
+            query,
+            limit,
+          }),
+          recommended: recommendStrategies(ctx.store, projectID, { role, query, limit: Math.min(limit, 10) }),
+        });
+        return;
+      }
+
+      if (method === "POST" && path === "/v1/strategies") {
+        const body = await readJson(req);
+        const projectID = String(body.projectID ?? "");
+        if (!projectID) return bad(res, "projectID_obrigatorio");
+        const result = createStrategy(ctx.store, {
+          projectID,
+          role: typeof body.role === "string" ? body.role : undefined,
+          scope: typeof body.scope === "string" ? body.scope : undefined,
+          title: String(body.title ?? ""),
+          description: typeof body.description === "string" ? body.description : undefined,
+          contextTags: Array.isArray(body.contextTags) ? (body.contextTags as string[]) : undefined,
+          sourceNoteIDs: Array.isArray(body.sourceNoteIDs) ? (body.sourceNoteIDs as string[]) : undefined,
+          confirm: body.confirm === true,
+        });
+        if (!result.ok) return bad(res, result.error);
+        send(res, 200, result);
+        return;
+      }
+
+      if (method === "GET" && path === "/v1/strategies/tracking") {
+        const projectID = url.searchParams.get("projectID") ?? "";
+        if (!projectID) return bad(res, "projectID_obrigatorio");
+        send(res, 200, {
+          tracking: listStrategyTracking(ctx.store, projectID, {
+            stepID: url.searchParams.get("stepID") ?? undefined,
+            strategyID: url.searchParams.get("strategyID") ?? undefined,
+            limit: Math.min(200, Math.max(1, Number(url.searchParams.get("limit") ?? 100) || 100)),
+          }),
+        });
+        return;
+      }
+
+      if (method === "POST" && path === "/v1/strategies/select") {
+        const body = await readJson(req);
+        const strategyID = String(body.strategyID ?? "");
+        const projectID = String(body.projectID ?? "");
+        if (!strategyID || !projectID) return bad(res, "strategyID_projectID_obrigatorios");
+        const result = selectStrategyForStep(ctx.store, {
+          strategyID,
+          projectID,
+          planID: typeof body.planID === "string" ? body.planID : undefined,
+          stepID: typeof body.stepID === "string" ? body.stepID : undefined,
+          sessionID: typeof body.sessionID === "string" ? body.sessionID : undefined,
+        });
+        if (!result.ok) return bad(res, result.error);
+        send(res, 200, result);
+        return;
+      }
+
+      if (method === "POST" && path === "/v1/strategies/apply") {
+        const body = await readJson(req);
+        const strategyID = String(body.strategyID ?? "");
+        const projectID = String(body.projectID ?? "");
+        const outcome = String(body.outcome ?? "");
+        if (!strategyID || !projectID || !["completed", "failed", "blocked"].includes(outcome)) {
+          return bad(res, "strategyID_projectID_outcome_obrigatorios");
+        }
+        const result = applyStrategyOutcome(ctx.store, {
+          strategyID,
+          projectID,
+          planID: typeof body.planID === "string" ? body.planID : undefined,
+          stepID: typeof body.stepID === "string" ? body.stepID : undefined,
+          attemptID: typeof body.attemptID === "string" ? body.attemptID : undefined,
+          outcome: outcome as "completed" | "failed" | "blocked",
+          evidence: typeof body.evidence === "string" ? body.evidence : undefined,
+        });
+        if (!result.ok) return bad(res, result.error);
+        send(res, 200, result);
+        return;
+      }
+
+      if (method === "POST" && path === "/v1/strategies/validate") {
+        const body = await readJson(req);
+        const strategyID = String(body.strategyID ?? "");
+        if (!strategyID) return bad(res, "strategyID_obrigatorio");
+        const result = validateStrategy(ctx.store, strategyID, {
+          confirm: body.confirm === true,
+          reason: typeof body.reason === "string" ? body.reason : undefined,
+        });
+        if (!result.ok) return bad(res, result.error);
+        send(res, 200, result);
+        return;
+      }
+
+      if (method === "POST" && path === "/v1/strategies/retire") {
+        const body = await readJson(req);
+        const strategyID = String(body.strategyID ?? "");
+        if (!strategyID) return bad(res, "strategyID_obrigatorio");
+        const result = retireStrategy(ctx.store, strategyID, {
+          reason: typeof body.reason === "string" ? body.reason : undefined,
+        });
+        if (!result.ok) return bad(res, result.error);
+        send(res, 200, result);
+        return;
+      }
+
+      if (method === "GET" && path === "/v1/focus/state") {
+        const projectID = url.searchParams.get("projectID") ?? "";
+        if (!projectID) return bad(res, "projectID_obrigatorio");
+        if (ctx.config.attention?.enabled === false) return bad(res, "atencao_desativada");
+        send(res, 200, getAttentionState(ctx.store, ctx.config, {
+          projectID,
+          sessionID: url.searchParams.get("sessionID") ?? undefined,
+          agent: url.searchParams.get("agent") ?? undefined,
+        }));
+        return;
+      }
+
+      if (method === "GET" && path === "/v1/focus/candidates") {
+        const projectID = url.searchParams.get("projectID") ?? "";
+        if (!projectID) return bad(res, "projectID_obrigatorio");
+        if (ctx.config.attention?.enabled === false) return bad(res, "atencao_desativada");
+        send(res, 200, {
+          candidates: listAttentionCandidates(ctx.store, ctx.config, {
+            projectID,
+            sessionID: url.searchParams.get("sessionID") ?? undefined,
+            agent: url.searchParams.get("agent") ?? undefined,
+          }),
+        });
+        return;
+      }
+
+      if (method === "GET" && path === "/v1/focus/snapshots") {
+        const projectID = url.searchParams.get("projectID") ?? "";
+        if (!projectID) return bad(res, "projectID_obrigatorio");
+        send(res, 200, {
+          snapshots: listTaskSnapshots(ctx.store, projectID, {
+            status: url.searchParams.get("status") ?? undefined,
+            workID: url.searchParams.get("workID") ?? undefined,
+            limit: Math.min(100, Math.max(1, Number(url.searchParams.get("limit") ?? 50) || 50)),
+          }),
+        });
+        return;
+      }
+
+      if (method === "GET" && path === "/v1/focus/calibration") {
+        if (ctx.config.attention?.enabled === false) return bad(res, "atencao_desativada");
+        const projectID = url.searchParams.get("projectID") ?? undefined;
+        const minSamples = Math.min(50, Math.max(1, Number(url.searchParams.get("minSamples") ?? 2) || 2));
+        send(res, 200, getAttentionCalibration(ctx.store, ctx.config, { projectID, minSamples }));
+        return;
+      }
+
+      if (method === "GET" && path === "/v1/focus/signals") {
+        const projectID = url.searchParams.get("projectID") ?? "";
+        if (!projectID) return bad(res, "projectID_obrigatorio");
+        send(res, 200, {
+          signals: listAttentionSignals(ctx.store, projectID, {
+            status: url.searchParams.get("status") ?? undefined,
+            kind: url.searchParams.get("kind") ?? undefined,
+            sessionID: url.searchParams.get("sessionID") ?? undefined,
+            agent: url.searchParams.get("agent") ?? undefined,
+            limit: Math.min(200, Math.max(1, Number(url.searchParams.get("limit") ?? 50) || 50)),
+          }),
+        });
+        return;
+      }
+
+      if (method === "GET" && path === "/v1/focus/decisions") {
+        const projectID = url.searchParams.get("projectID") ?? "";
+        if (!projectID) return bad(res, "projectID_obrigatorio");
+        send(res, 200, {
+          decisions: listAttentionDecisions(ctx.store, projectID, Math.min(200, Math.max(1, Number(url.searchParams.get("limit") ?? 100) || 100))),
+        });
+        return;
+      }
+
+      if (method === "POST" && path.startsWith("/v1/focus/")) {
+        if (ctx.config.attention?.enabled === false) return bad(res, "atencao_desativada");
+        const body = await readJson(req);
+        const projectID = String(body.projectID ?? "");
+        const action = path.slice("/v1/focus/".length);
+        if (action === "scan") {
+          const result = scanAttentionSignals(ctx.store, ctx.config, projectID || undefined);
+          if (projectID) refreshSnapshotNow(projectID);
+          send(res, 200, result);
+          return;
+        }
+        if (action === "signals/ack") {
+          if (!projectID) return bad(res, "projectID_obrigatorio");
+          const result = ackAttentionSignal(ctx.store, {
+            projectID,
+            id: typeof body.id === "string" ? body.id : undefined,
+            kind: typeof body.kind === "string" ? body.kind : undefined,
+            all: body.all === true,
+          });
+          if (!result.ok) return bad(res, result.error);
+          refreshSnapshotNow(projectID);
+          send(res, 200, result);
+          return;
+        }
+        if (!projectID) return bad(res, "projectID_obrigatorio");
+        const sessionID = typeof body.sessionID === "string" ? body.sessionID : undefined;
+        const agent = typeof body.agent === "string" ? body.agent : undefined;
+        if (action === "observe") {
+          const result = observeAttention(ctx.store, ctx.config, { projectID, sessionID, agent });
+          refreshSnapshotNow(projectID);
+          send(res, 200, result);
+          return;
+        }
+        if (action === "select") {
+          const result = selectAttention(ctx.store, ctx.config, {
+            projectID,
+            sessionID,
+            agent,
+            workID: typeof body.workID === "string" ? body.workID : undefined,
+            checkpoint: typeof body.checkpoint === "string" ? body.checkpoint : undefined,
+            force: body.force === true,
+          });
+          if (!result.ok) return bad(res, result.error);
+          refreshSnapshotNow(projectID);
+          send(res, 200, result);
+          return;
+        }
+        if (action === "reassess") {
+          const result = reassessAttention(ctx.store, ctx.config, { projectID, sessionID, agent });
+          if (!result.ok) return bad(res, result.error);
+          refreshSnapshotNow(projectID);
+          send(res, 200, result);
+          return;
+        }
+        if (action === "suspend") {
+          const result = suspendAttention(ctx.store, ctx.config, {
+            projectID,
+            sessionID,
+            agent,
+            workID: typeof body.workID === "string" ? body.workID : undefined,
+            checkpoint: typeof body.checkpoint === "string" ? body.checkpoint : undefined,
+            reason: typeof body.reason === "string" ? body.reason : undefined,
+            resumeWhen: Array.isArray(body.resumeWhen) ? (body.resumeWhen as string[]) : undefined,
+            nextAction: typeof body.nextAction === "string" ? body.nextAction : undefined,
+          });
+          if (!result.ok) return bad(res, result.error);
+          refreshSnapshotNow(projectID);
+          send(res, 200, result);
+          return;
+        }
+        if (action === "resume") {
+          const result = resumeAttention(ctx.store, ctx.config, {
+            projectID,
+            sessionID,
+            agent,
+            workID: typeof body.workID === "string" ? body.workID : undefined,
+          });
+          if (!result.ok) return bad(res, result.error);
+          refreshSnapshotNow(projectID);
+          send(res, 200, result);
+          return;
+        }
+        if (action === "explore") {
+          const result = exploreAttention(ctx.store, ctx.config, { projectID, sessionID, agent });
+          if (!result.ok) return bad(res, result.error);
+          refreshSnapshotNow(projectID);
+          send(res, 200, result);
+          return;
+        }
+        return bad(res, "acao_foco_desconhecida");
+      }
+
+      if (method === "GET" && path === "/v1/agent/specializations") {
+        const roleParam = url.searchParams.get("role") ?? "";
+        const noteID = url.searchParams.get("noteID") ?? undefined;
+        let role: ReturnType<typeof normalizeAgentRole> | "global" | undefined;
+        if (roleParam) {
+          const raw = roleParam.trim().toLowerCase();
+          if (raw === "global") role = "global";
+          else if (raw === "plan" || raw === "planner" || raw === "build" || raw === "builder" || raw === "software-engineer") {
+            role = raw === "software-engineer" ? "software-engineer" : normalizeAgentRole(raw);
+          } else {
+            return bad(res, "role_invalido");
+          }
+        }
+        send(res, 200, { specializations: listSpecializations(ctx.store, { role, noteID }) });
+        return;
+      }
+
+      if (method === "GET" && path === "/v1/agent/specializations/candidates") {
+        const projectID = url.searchParams.get("projectID") ?? "";
+        if (!projectID) return bad(res, "projectID_obrigatorio");
+        const result = specializationCandidates(ctx.store, {
+          projectID,
+          role: url.searchParams.get("role") ?? undefined,
+          eligibleOnly: url.searchParams.get("eligibleOnly") === "true",
+          limit: Math.min(100, Number(url.searchParams.get("limit") ?? 30) || 30),
+        });
+        if ("error" in result) return bad(res, result.error);
+        send(res, 200, result);
+        return;
+      }
+
+      if (method === "POST" && path === "/v1/agent/specializations/promote") {
+        const body = await readJson(req);
+        const projectID = String(body.projectID ?? "");
+        const noteID = String(body.noteID ?? "");
+        if (!projectID || !noteID) return bad(res, "projectID_e_noteID_obrigatorios");
+        const result = promoteSpecialization(ctx.store, {
+          projectID,
+          noteID,
+          role: typeof body.role === "string" ? body.role : undefined,
+          scope: typeof body.scope === "string" ? body.scope : undefined,
+          reason: typeof body.reason === "string" ? body.reason : undefined,
+          confirm: body.confirm === true,
+        });
+        if (!result.ok) return bad(res, result.error);
+        ctx.worker?.poke();
+        send(res, 200, result);
+        return;
+      }
+
+      if (method === "POST" && path === "/v1/agent/specializations/demote") {
+        const body = await readJson(req);
+        const projectID = String(body.projectID ?? "");
+        const noteID = String(body.noteID ?? "");
+        if (!projectID || !noteID) return bad(res, "projectID_e_noteID_obrigatorios");
+        const result = demoteSpecialization(ctx.store, {
+          projectID,
+          noteID,
+          role: typeof body.role === "string" ? body.role : undefined,
+          reason: typeof body.reason === "string" ? body.reason : undefined,
+        });
+        if (!result.ok) return bad(res, result.error);
+        ctx.worker?.poke();
+        send(res, 200, result);
+        return;
+      }
+
+      if (method === "GET" && path === "/v1/agent/context") {
+        const projectID = url.searchParams.get("projectID") ?? "";
+        if (!projectID) return bad(res, "projectID_obrigatorio");
+        send(
+          res,
+          200,
+          agentContext(ctx.store, ctx.config, {
+            projectID,
+            sessionID: url.searchParams.get("sessionID") ?? undefined,
+            agent: url.searchParams.get("agent") ?? undefined,
+            query: url.searchParams.get("query") ?? undefined,
+          }),
+        );
+        return;
+      }
+
+      if (method === "POST" && path === "/v1/plans/lease") {
+        const body = await readJson(req);
+        const projectID = String(body.projectID ?? "");
+        const planID = String(body.planID ?? "");
+        const sessionID = String(body.sessionID ?? "");
+        if (!projectID || !planID || !sessionID) return bad(res, "projectID_planID_sessionID_obrigatorios");
+        const result = acquirePlanLease(
+          ctx.store,
+          projectID,
+          planID,
+          sessionID,
+          typeof body.ttlMs === "number" ? body.ttlMs : undefined,
+        );
+        if (!result.ok) {
+          const status = result.error === "plano_em_uso_por_outra_sessao" ? 409 : 400;
+          send(res, status, result);
+          return;
+        }
+        refreshSnapshotNow(projectID);
+        send(res, 200, result);
+        return;
+      }
+
+      if (method === "POST" && path === "/v1/plans/release") {
+        const body = await readJson(req);
+        const projectID = String(body.projectID ?? "");
+        const planID = String(body.planID ?? "");
+        const sessionID = String(body.sessionID ?? "");
+        if (!projectID || !planID || !sessionID) return bad(res, "projectID_planID_sessionID_obrigatorios");
+        const result = releasePlanLease(ctx.store, projectID, planID, sessionID);
+        if (!result.ok) {
+          send(res, result.error === "lease_de_outra_sessao" ? 409 : 400, result);
+          return;
+        }
+        refreshSnapshotNow(projectID);
+        send(res, 200, result);
+        return;
+      }
+
+      if (method === "POST" && path === "/v1/plans/start") {
+        const body = await readJson(req);
+        const projectID = String(body.projectID ?? "");
+        const planID = String(body.planID ?? "");
+        const sessionID = String(body.sessionID ?? "");
+        if (!projectID || !planID || !sessionID) return bad(res, "projectID_planID_sessionID_obrigatorios");
+        const result = startPlanStep(
+          ctx.store,
+          projectID,
+          planID,
+          sessionID,
+          typeof body.stepID === "string" && body.stepID ? body.stepID : undefined,
+        );
+        if (!result.ok) {
+          const status = result.error === "plano_em_uso_por_outra_sessao" ? 409 : 400;
+          send(res, status, result);
+          return;
+        }
+        refreshSnapshotNow(projectID);
+        const next = nextPlanStep(ctx.store, projectID, planID);
+        send(res, 200, { ...(next ?? {}), run: result.run, startedStepID: result.stepID, attempt: result.attempt });
+        return;
+      }
+
+      if (method === "GET" && path === "/v1/plans/next") {
+        const projectID = url.searchParams.get("projectID") ?? "";
+        const next = nextPlanStep(ctx.store, projectID, url.searchParams.get("planID") ?? undefined);
+        if (!next) return send(res, 404, { error: "plano_inexistente" });
+        const projectMap = getProjectMap(ctx.store, projectID);
+        const modulePaths = next.currentStep?.modulePaths ?? [];
+        const moduleHints = listModuleMaps(ctx.store, projectID)
+          .filter((mod) => modulePaths.includes(mod.modulePath))
+          .map((mod) => ({ modulePath: mod.modulePath, summary: mod.summary }));
+        send(res, 200, { ...next, mapSummary: projectMap?.summary ?? "", moduleHints });
+        return;
+      }
+
+      if (method === "POST" && path === "/v1/plans/result") {
+        const body = await readJson(req);
+        const projectID = String(body.projectID ?? "");
+        const planID = String(body.planID ?? "");
+        const stepID = String(body.stepID ?? "");
+        if (!projectID || !planID || !stepID) return bad(res, "projectID_planID_stepID_obrigatorios");
+        try {
+          const next = recordPlanResult(ctx.store, projectID, planID, stepID, {
+            sessionID: typeof body.sessionID === "string" && body.sessionID ? body.sessionID : undefined,
+            status: body.status as never,
+            manualConfirmations: Array.isArray(body.manualConfirmations) ? (body.manualConfirmations as string[]) : undefined,
+            appliedStrategyIDs: Array.isArray(body.appliedStrategyIDs) ? (body.appliedStrategyIDs as string[]) : undefined,
+            summary: typeof body.summary === "string" ? body.summary : undefined,
+            filesChanged: Array.isArray(body.filesChanged) ? (body.filesChanged as string[]) : undefined,
+            commands: Array.isArray(body.commands) ? (body.commands as string[]) : undefined,
+            tests: body.tests && typeof body.tests === "object" ? (body.tests as never) : undefined,
+            evidence: body.evidence as string | string[] | undefined,
+            evidenceSlotIds: Array.isArray(body.evidenceSlotIds) ? (body.evidenceSlotIds as string[]) : undefined,
+            commitSha: typeof body.commitSha === "string" ? body.commitSha : undefined,
+            blockers: Array.isArray(body.blockers) ? (body.blockers as string[]) : undefined,
+            memorySuggestions: Array.isArray(body.memorySuggestions) ? (body.memorySuggestions as string[]) : undefined,
+            idempotencyKey:
+              typeof body.idempotencyKey === "string" && body.idempotencyKey
+                ? body.idempotencyKey
+                : typeof body.resultID === "string" && body.resultID
+                  ? body.resultID
+                  : undefined,
+          });
+          if (!next) return send(res, 404, { error: "plano_ou_etapa_inexistente" });
+          refreshSnapshotNow(projectID);
+          send(res, 200, { ...next });
+        } catch (error) {
+          const message = redact((error as Error).message).slice(0, 300);
+          if (message.includes("resultado_conflitante")) {
+            send(res, 409, { error: "resultado_conflitante" });
+            return;
+          }
+          bad(res, message);
+        }
+        return;
+      }
+
+      if (method === "POST" && path === "/v1/graph/rebuild") {
+        const body = await readJson(req);
+        let project = resolveProject(ctx.store, body.project);
+        if (!project && typeof body.projectID === "string") {
+          project = ctx.store.get<ProjectRow>("SELECT * FROM projects WHERE id = ?", [body.projectID]);
+        }
+        if (!project) return bad(res, "project_invalido");
+        const result = rebuildProjectGraph(ctx.store, ctx.config, project.id);
+        send(res, 200, { ok: true, projectID: project.id, ...result, stats: graphStats(ctx.store, project.id) });
+        return;
+      }
+
+      if (method === "GET" && path === "/v1/graph") {
+        const projectID = url.searchParams.get("projectID") ?? "";
+        if (!projectID) return bad(res, "projectID_obrigatorio");
+        send(res, 200, { projectID, ...graphStats(ctx.store, projectID) });
+        return;
+      }
+
+      if (method === "POST" && path === "/v1/embeddings/refresh") {
+        const body = await readJson(req);
+        let project = resolveProject(ctx.store, body.project);
+        if (!project && typeof body.projectID === "string") {
+          project = ctx.store.get<ProjectRow>("SELECT * FROM projects WHERE id = ?", [body.projectID]);
+        }
+        if (!project) return bad(res, "project_invalido");
+        const result = await embedNotesSemantic(ctx.store, ctx.config, project.id, Number(body.batch ?? 12) || 12);
+        send(res, 200, { ok: true, projectID: project.id, ...result });
+        return;
+      }
+
+      if (method === "POST" && path === "/v1/rag/feedback") {
+        const body = await readJson(req);
+        const projectID = String(body.projectID ?? "");
+        const channel = String(body.channel ?? "");
+        if (!projectID || !channel) return bad(res, "projectID_e_channel_obrigatorios");
+        ctx.store.run(
+          "INSERT INTO rag_feedback(id, project_id, channel, entity_type, entity_id, query, useful, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+          [
+            randomId("rfb"),
+            projectID,
+            channel,
+            String(body.entityType ?? ""),
+            String(body.entityID ?? ""),
+            String(body.query ?? "").slice(0, 500),
+            body.useful === true ? 1 : 0,
+            now(),
+          ],
+        );
+        send(res, 200, { ok: true });
+        return;
+      }
+
+      if (method === "POST" && path === "/v1/rag/index") {
+        const body = await readJson(req);
+        let project = resolveProject(ctx.store, body.project);
+        if (!project && typeof body.projectID === "string") {
+          project = ctx.store.get<ProjectRow>("SELECT * FROM projects WHERE id = ?", [body.projectID]);
+        }
+        if (!project) return bad(res, "project_invalido");
+        const result = indexProjectRag(ctx.store, ctx.config, project.id);
+        send(res, 200, { ok: true, projectID: project.id, ...result });
+        return;
+      }
+
+      if (method === "POST" && path === "/v1/rag/retrieve") {
+        const body = await readJson(req);
+        let project = resolveProject(ctx.store, body.project);
+        if (!project && typeof body.projectID === "string") {
+          project = ctx.store.get<ProjectRow>("SELECT * FROM projects WHERE id = ?", [body.projectID]);
+        }
+        if (!project) return bad(res, "project_invalido");
+        const query = String(body.query ?? "");
+        if (!query) return bad(res, "query_obrigatoria");
+        await ensureQueryEmbedding(ctx.store, ctx.config, query, project.id);
+        let reflexNoteIDs: string[] | undefined;
+        if (typeof body.slotID === "string" && body.slotID) {
+          const slot = ctx.store.get<import("./db.ts").SlotRow>("SELECT * FROM slots WHERE id = ?", [body.slotID]);
+          if (slot) {
+            try {
+              const parsed = JSON.parse(slot.reflex_json) as unknown;
+              if (Array.isArray(parsed)) reflexNoteIDs = parsed.filter((id): id is string => typeof id === "string");
+            } catch {
+              reflexNoteIDs = undefined;
+            }
+          }
+        }
+        const result = retrieveMultiRag(ctx.store, ctx.config, {
+          projectID: project.id,
+          projectDir: project.directory,
+          query,
+          stableText: typeof body.stableText === "string" ? body.stableText : undefined,
+          head: typeof body.head === "string" ? body.head : undefined,
+          hybrid: body.hybrid !== false,
+          reflexNoteIDs,
+        });
+        send(res, 200, {
+          projectID: project.id,
+          query,
+          routed: result.routed,
+          tokens: result.tokens,
+          channels: result.channels,
+          items: result.selected.map((item) => ({ ...item, text: item.text.slice(0, 1000) })),
+        });
+        return;
+      }
+
+      if (method === "GET" && path === "/v1/map") {
+        const projectID = url.searchParams.get("projectID") ?? "";
+        const modulePath = url.searchParams.get("module") ?? "";
+        if (!projectID) return bad(res, "projectID_obrigatorio");
+        if (modulePath) {
+          const module = getModuleMap(ctx.store, projectID, modulePath);
+          if (!module) return send(res, 404, { error: "modulo_inexistente" });
+          send(res, 200, { module });
+          return;
+        }
+        const map = getProjectMap(ctx.store, projectID);
+        if (!map) return send(res, 404, { error: "mapa_inexistente" });
+        send(res, 200, { map, modules: listModuleMaps(ctx.store, projectID) });
+        return;
+      }
+
+      if (method === "POST" && path === "/v1/map/refresh") {
+        const body = await readJson(req);
+        const project = ctx.store.get<ProjectRow>("SELECT * FROM projects WHERE id = ?", [String(body.projectID ?? "")]);
+        if (!project) return bad(res, "projeto_inexistente");
+        try {
+          const before = getProjectMap(ctx.store, project.id);
+          const map = refreshProjectMap(ctx.store, ctx.config, project.id, body.force === true);
+          refreshSnapshotNow(project.id);
+          ctx.worker?.poke();
+          send(res, 200, { ok: true, changed: !before || before.version !== map.version, map });
+        } catch (error) {
+          bad(res, redact((error as Error).message).slice(0, 300));
+        }
+        return;
+      }
+
+      if (method === "GET" && path === "/v1/snapshot") {
+        if (!ctx.config.snapshot?.enabled) return bad(res, "snapshot_desativado");
+        const projectID = url.searchParams.get("projectID") ?? "";
+        if (!projectID) return bad(res, "projectID_obrigatorio");
+        const level = url.searchParams.get("level") ?? "executive";
+        if (level === "module") {
+          const modulePath = url.searchParams.get("module") ?? "";
+          if (!modulePath) return bad(res, "module_obrigatorio");
+          let module = getModuleSnapshot(ctx.store, projectID, modulePath);
+          if (!module) {
+            buildProjectSnapshot(ctx.store, projectID);
+            module = getModuleSnapshot(ctx.store, projectID, modulePath);
+          }
+          if (!module) return send(res, 404, { error: "modulo_nao_encontrado" });
+          send(res, 200, { module });
+          return;
+        }
+        let snapshot = getLatestSnapshot(ctx.store, projectID);
+        let markdown = snapshot ? renderSnapshotMarkdown(snapshot) : "";
+        if (!snapshot) {
+          const built = buildProjectSnapshot(ctx.store, projectID);
+          if (!built) return send(res, 404, { error: "projeto_inexistente" });
+          snapshot = built.snapshot;
+          markdown = built.markdown;
+        }
+        send(res, 200, { snapshot, markdown });
+        return;
+      }
+
+      if (method === "GET" && path === "/v1/snapshot/markdown") {
+        if (!ctx.config.snapshot?.enabled) return bad(res, "snapshot_desativado");
+        const projectID = url.searchParams.get("projectID") ?? "";
+        if (!projectID) return bad(res, "projectID_obrigatorio");
+        let snapshot = getLatestSnapshot(ctx.store, projectID);
+        if (!snapshot) {
+          const built = buildProjectSnapshot(ctx.store, projectID);
+          if (!built) return send(res, 404, { error: "projeto_inexistente" });
+          snapshot = built.snapshot;
+        }
+        send(res, 200, { markdown: renderSnapshotMarkdown(snapshot), version: snapshot.version });
+        return;
+      }
+
+      if (method === "POST" && path === "/v1/snapshot/refresh") {
+        if (!ctx.config.snapshot?.enabled) return bad(res, "snapshot_desativado");
+        const body = await readJson(req);
+        const projectID = String(body.projectID ?? "");
+        if (!projectID) return bad(res, "projectID_obrigatorio");
+        const built = buildProjectSnapshot(ctx.store, projectID);
+        if (!built) return send(res, 404, { error: "projeto_inexistente" });
+        ctx.worker?.poke();
+        send(res, 200, {
+          changed: built.changed,
+          moduleCount: built.moduleCount,
+          snapshot: built.snapshot,
+          markdown: built.markdown,
+        });
+        return;
+      }
+
+      if (method === "GET" && path === "/v1/memory/utility") {
+        const projectID = url.searchParams.get("projectID") ?? "";
+        if (!projectID) return bad(res, "projectID_obrigatorio");
+        const limit = Math.min(200, Math.max(1, Number(url.searchParams.get("limit") ?? 50) || 50));
+        send(res, 200, {
+          projectID,
+          utility: listMemoryUtility(ctx.store, projectID, limit),
+          outcomes: listMemoryOutcomes(ctx.store, projectID, limit),
+        });
+        return;
+      }
+
+      if (method === "GET" && path === "/v1/metacognition") {
+        const projectID = url.searchParams.get("projectID") ?? "";
+        if (!projectID) return bad(res, "projectID_obrigatorio");
+        const project = ctx.store.get<ProjectRow>("SELECT * FROM projects WHERE id = ?", [projectID]);
+        if (!project) return send(res, 404, { error: "projeto_inexistente" });
+        const days = Math.min(365, Math.max(1, Number(url.searchParams.get("days") ?? 30) || 30));
+        const report = buildMetacognitionReport(ctx.store, projectID, { days, config: ctx.config });
+        const text = renderMetacognitionText(report);
+        send(res, 200, { report, text, tokens: estimateTokens(text) });
+        return;
+      }
+
+      if (method === "GET" && path === "/v1/ledger") {
+        const projectID = url.searchParams.get("projectID") ?? "";
+        const commits = ctx.store.all(
+          "SELECT sha, project_id, ts, kind, summary, event_count, created_at FROM ledger_commits WHERE project_id = ? ORDER BY ts DESC LIMIT 50",
+          [projectID],
+        );
+        const events = ctx.store.all<{ ts: number; kind: string; entity_type: string; entity_id: string; status: string; commit_sha: string | null; payload: string }>(
+          "SELECT ts, kind, entity_type, entity_id, status, commit_sha, payload FROM ledger_events WHERE project_id = ? ORDER BY ts DESC LIMIT 100",
+          [projectID],
+        );
+        const pending = ctx.store.get<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM ledger_events WHERE project_id = ? AND status = 'pendente'",
+          [projectID],
+        )?.n ?? 0;
+        const tsNow = now();
+        const oldestPending = ctx.store.get<{ ts: number }>(
+          "SELECT MIN(ts) AS ts FROM ledger_events WHERE project_id = ? AND status = 'pendente'",
+          [projectID],
+        );
+        const oldestPendingTs = typeof oldestPending?.ts === "number" ? oldestPending.ts : null;
+        const oldestPendingByKind = ctx.store
+          .all<{ kind: string; ts: number; count: number }>(
+            "SELECT kind, MIN(ts) AS ts, COUNT(*) AS count FROM ledger_events WHERE project_id = ? AND status = 'pendente' GROUP BY kind ORDER BY ts ASC",
+            [projectID],
+          )
+          .map((row) => ({ kind: row.kind, ts: row.ts, ageMs: Math.max(0, tsNow - row.ts), count: row.count }));
+        const lastCommittedEvent = ctx.store.get<{ ts: number }>(
+          "SELECT MAX(ts) AS ts FROM ledger_events WHERE project_id = ? AND status = 'commitado'",
+          [projectID],
+        );
+        const lastCommit = ctx.store.get<{ ts: number; sha: string }>(
+          "SELECT ts, sha FROM ledger_commits WHERE project_id = ? ORDER BY ts DESC LIMIT 1",
+          [projectID],
+        );
+        const lastProgressRow = ctx.store.get<{ ts: number }>(
+          "SELECT MAX(updated_at) AS ts FROM ledger_events WHERE project_id = ? AND status = 'commitado'",
+          [projectID],
+        );
+        const lastCommittedEventTs = typeof lastCommittedEvent?.ts === "number" ? lastCommittedEvent.ts : null;
+        const lastCommitTs = typeof lastCommit?.ts === "number" ? lastCommit.ts : null;
+        const lastCommitSha = typeof lastCommit?.sha === "string" ? lastCommit.sha : null;
+        const lastProgressTs = typeof lastProgressRow?.ts === "number" ? lastProgressRow.ts : lastCommitTs;
+        send(res, 200, {
+          projectID,
+          repo: projectRepoDirForResponse(ctx.config, projectID),
+          pending,
+          commits,
+          events: events.map((event) => ({ ...event, payload: redact(event.payload).slice(0, 500) })),
+          lag: {
+            oldestPendingTs,
+            oldestPendingAgeMs: oldestPendingTs === null ? null : Math.max(0, tsNow - oldestPendingTs),
+            oldestPendingByKind,
+          },
+          progress: {
+            lastProgressTs,
+            lastCommittedEventTs,
+            lastCommitTs,
+            lastCommitSha,
+          },
+        });
+        return;
+      }
+
+      if (method === "POST" && path === "/v1/ledger/commit") {
+        const body = await readJson(req);
+        const project = ctx.store.get<ProjectRow>("SELECT * FROM projects WHERE id = ?", [String(body.projectID ?? "")]);
+        if (!project) return bad(res, "projeto_inexistente");
+        if (body.snapshot === true) {
+          recordLedgerEvent(ctx.store, {
+            projectID: project.id,
+            kind: "ledger.snapshot",
+            entityType: "project",
+            entityID: project.id,
+            payload: { snapshot: true },
+            delayMs: 0,
+          });
+        }
+        const result = flushProjectLedger(ctx.store, ctx.config, project.id);
+        ctx.worker?.poke();
+        send(res, 200, result);
+        return;
+      }
+
+      if (method === "POST" && path === "/v1/ledger/pull") {
+        const body = await readJson(req);
+        const project = ctx.store.get<ProjectRow>("SELECT * FROM projects WHERE id = ?", [String(body.projectID ?? "")]);
+        if (!project) return bad(res, "projeto_inexistente");
+        const result = syncFromGit(ctx.store, ctx.config, project.id);
+        ctx.worker?.poke();
+        send(res, 200, result);
+        return;
+      }
+
+      if (method === "POST" && path === "/v1/ledger/restore") {
+        const body = await readJson(req);
+        const projectID = String(body.projectID ?? "");
+        const commitSha = String(body.commitSha ?? "");
+        const entityType = String(body.entityType ?? "");
+        const entityID = String(body.entityID ?? "");
+        if (!projectID || !commitSha || !entityType || !entityID) return bad(res, "projectID_commitSha_entityType_entityID_obrigatorios");
+        const result = restoreFromLedger(ctx.store, ctx.config, { projectID, commitSha, entityType, entityID });
+        if (!result.restored) return send(res, 400, { error: result.reason ?? "falha_na_restauracao", ...result });
+        ctx.worker?.poke();
+        send(res, 200, result);
         return;
       }
 
@@ -588,7 +1816,14 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
             calls: aux?.calls ?? 0,
             inputTokens: aux?.input ?? 0,
             outputTokens: aux?.output ?? 0,
+            bySource: ctx.store.all<{ source: string; calls: number; inputTokens: number; outputTokens: number }>(
+              `SELECT source, COUNT(*) AS calls, COALESCE(SUM(input_tokens),0) AS inputTokens, COALESCE(SUM(output_tokens),0) AS outputTokens
+                 FROM model_calls WHERE project_id = ? AND kind = 'aux' AND ts >= ? GROUP BY source ORDER BY calls DESC`,
+              [projectID, since],
+            ),
           },
+          auxBudget: auxUsageToday(ctx.store, ctx.config),
+          rag: { channels: listRagChannelStats(ctx.store, projectID) },
           jobs: ctx.store.all<{ state: string; n: number }>("SELECT state, COUNT(*) AS n FROM jobs GROUP BY state"),
           lastSleep: Number(ctx.store.metaGet("last_sleep") ?? 0) || null,
         });

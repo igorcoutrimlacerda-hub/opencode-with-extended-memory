@@ -7,6 +7,11 @@ import { segmentEpisodes } from "./core/episodes.ts";
 import { buildStableBlock } from "./core/inject.ts";
 import { mergeDuplicateNotes, recalcImportance } from "./core/notes.ts";
 import { openTasks } from "./core/tasks.ts";
+import { recordLedgerEvent } from "./ledger-events.ts";
+import { maybeScheduleMapRefresh } from "./maps.ts";
+import { maybeEnqueueAliasJob } from "./semantic.ts";
+import { maybeEnqueueSpecializationScan } from "./core/specializations.ts";
+import { maybeScheduleSnapshotRefresh } from "./snapshot-scheduler.ts";
 
 const START = "<!-- memoria:inicio -->";
 const END = "<!-- memoria:fim -->";
@@ -95,6 +100,18 @@ export function sleepProject(
     store.enqueue({ kind: "extract_episode", projectID, payload: { episodeID: episode.id }, runAfter: now() + 500 });
   }
   const guideResult = generateGuide(store, config, projectID);
+  // Aliases are generated in batches during consolidation/manual reindex, not after every turn.
+  maybeEnqueueAliasJob(store, config, projectID);
+  maybeScheduleMapRefresh(store, config, projectID);
+  maybeEnqueueSpecializationScan(store, projectID);
+  maybeScheduleSnapshotRefresh(store, projectID, config, 500);
   store.metaSet("last_sleep", String(now()));
+  recordLedgerEvent(store, {
+    projectID,
+    kind: "sleep.completed",
+    entityType: "project",
+    entityID: projectID,
+    payload: { episodes, merged, queuedEpisodes: pending.length },
+  });
   return { episodes, merged, guide: guideResult.written ?? "memória interna", queuedEpisodes: pending.length };
 }

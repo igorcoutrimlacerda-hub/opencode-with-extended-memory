@@ -272,15 +272,231 @@ function suiteE(store: Store): Suite {
   };
 }
 
+interface ExtendedFact {
+  id: string;
+  statement: string;
+  original: string;
+  one: string;
+  two: string;
+}
+
+const EXTENDED_FACTS: ExtendedFact[] = [
+  { id: "ext_tests", statement: "Sempre use bun test para validar os testes do projeto.", original: "bun test testes projeto", one: "bun testing testes projeto", two: "bun testing project" },
+  { id: "ext_commands", statement: "Sempre registre os comandos e mensagens de erro do projeto neste arquivo.", original: "comandos mensagens erro projeto arquivo", one: "commands mensagens erro projeto arquivo", two: "commands messages error project file" },
+  { id: "ext_database", statement: "Decidimos guardar o banco de dados local em um arquivo seguro.", original: "banco dados local arquivo seguro", one: "database dados local arquivo seguro", two: "database local file safe" },
+  { id: "ext_pure", statement: "Prefiro funções puras e sem estado global no núcleo.", original: "funções puras estado global núcleo", one: "functions puras estado global núcleo", two: "functions pure state global" },
+  { id: "ext_cache", statement: "Decidimos usar cache local para as requisições do agente.", original: "cache local requisições agente", one: "cache local requests agente", two: "cache local requests agent" },
+  { id: "ext_security", statement: "Sempre valide a segurança e a configuração da sessão antes de instalar dependências.", original: "segurança configuração sessão instalar dependências", one: "security configuração sessão instalar dependências", two: "security config session install dependencies" },
+  { id: "ext_integration", statement: "Nunca esqueça de rodar o teste de integração depois de salvar o arquivo.", original: "rodar teste integração salvar arquivo", one: "run teste integração salvar arquivo", two: "run test integration save file" },
+  { id: "ext_docs", statement: "Prefiro mensagens de decisão e restrição na documentação do projeto.", original: "mensagens decisão restrição documentação projeto", one: "messages decisão restrição documentação projeto", two: "messages decision restriction documentation project" },
+  { id: "ext_model", statement: "Sempre revise o modelo do agente e as variáveis de configuração.", original: "modelo agente variáveis configuração", one: "model agente variáveis configuração", two: "model agent variables config" },
+  { id: "ext_episode", statement: "Nunca remova o episódio ou a memória da tarefa sem confirmar.", original: "remova episódio memória tarefa confirmar", one: "remove episódio memória tarefa confirmar", two: "remove episode memory task confirm" },
+  { id: "ext_queue", statement: "Sempre execute a fila de tarefas do projeto antes de atualizar o banco.", original: "execute fila tarefas projeto atualizar banco", one: "run fila tarefas projeto atualizar banco", two: "run queue tasks project update database" },
+  { id: "ext_errors", statement: "Prefiro registrar erros de segurança na memória do projeto.", original: "erros segurança memória projeto", one: "errors segurança memória projeto", two: "errors security memory project" },
+];
+
+const NOISE_TEMPLATES = [
+  "Ajustei o layout do painel e o contraste das cores.",
+  "O gráfico de atividades agora carrega mais rápido.",
+  "Refatorei a rotina de formatação de datas.",
+  "A janela de pré-visualização ficou mais responsiva.",
+  "Corrigi o alinhamento da tabela de horários.",
+  "Melhorei a animação de abertura das abas.",
+  "O filtro visual agora lembra a última escolha.",
+  "Reduzi o tamanho do ícone da barra lateral.",
+  "Atualizei o texto de boas-vindas da página inicial.",
+  "O tema escuro foi ajustado para melhor contraste.",
+  "A barra de progresso agora anima suavemente.",
+  "Simplifiquei o menu lateral e removi atalhos repetidos.",
+];
+
+const EXTENDED_NOISE = 360;
+
+interface ExtendedCorpus {
+  projectID: string;
+  facts: Map<string, { factID: string; hypothesisIDs: string[] }>;
+  notes: number;
+}
+
+function syntheticSlot(store: Store, projectID: string, sessionID: string, userText: string, assistantText: string): string {
+  const id = randomId("slot");
+  const ts = now();
+  store.run(
+    "INSERT INTO slots(id, project_id, session_id, ts, user_text, assistant_text, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)",
+    [id, projectID, sessionID, ts, userText, assistantText, ts],
+  );
+  return id;
+}
+
+function buildExtendedCorpus(store: Store, config: Config): ExtendedCorpus {
+  const project = ensureProject(store, { id: "prj_bench_ext", directory: join(PROJECT_DIR, "ext") });
+  const facts = new Map<string, { factID: string; hypothesisIDs: string[] }>();
+  let notes = 0;
+
+  for (const fact of EXTENDED_FACTS) {
+    const factSlot = syntheticSlot(store, project.id, "ses_bench_ext", fact.statement, "");
+    const slot = store.get<import("../memd/src/db.ts").SlotRow>("SELECT * FROM slots WHERE id = ?", [factSlot])!;
+    const saved = saveVerifiedNote(
+      store,
+      project,
+      slot,
+      { statement: fact.statement, type: "fato", evidence: fact.statement },
+      { source: "bench" },
+      config.embeddings,
+    );
+    if (!saved.note) throw new Error(`falha ao criar fato sintético ${fact.id}`);
+    notes++;
+    const hypothesisIDs: string[] = [];
+    const hypotheses = [
+      `Hipótese concorrente: ${fact.two}.`,
+      `Outra hipótese: ${fact.one}.`,
+    ];
+    for (const statement of hypotheses) {
+      const hypSlot = syntheticSlot(store, project.id, "ses_bench_ext", "", statement);
+      const hypRow = store.get<import("../memd/src/db.ts").SlotRow>("SELECT * FROM slots WHERE id = ?", [hypSlot])!;
+      const hyp = saveVerifiedNote(
+        store,
+        project,
+        hypRow,
+        { statement, type: "fato", evidence: statement },
+        { source: "bench" },
+        config.embeddings,
+      );
+      if (hyp.note) {
+        hypothesisIDs.push(hyp.note.id);
+        notes++;
+      }
+    }
+    facts.set(fact.id, { factID: saved.note.id, hypothesisIDs });
+  }
+
+  for (let i = 0; i < EXTENDED_NOISE; i++) {
+    const template = NOISE_TEMPLATES[i % NOISE_TEMPLATES.length]!;
+    const statement = `${template} (ruido${i} alfa${i} beta${i} gama${i})`;
+    const slotID = syntheticSlot(store, project.id, "ses_bench_ext", statement, "");
+    const slot = store.get<import("../memd/src/db.ts").SlotRow>("SELECT * FROM slots WHERE id = ?", [slotID])!;
+    const saved = saveVerifiedNote(
+      store,
+      project,
+      slot,
+      { statement, type: "fato", evidence: statement },
+      { source: "bench" },
+      config.embeddings,
+    );
+    if (saved.note) notes++;
+  }
+
+  return { projectID: project.id, facts, notes };
+}
+
+function suiteF(store: Store, corpus: ExtendedCorpus): Suite {
+  const variants = ["original", "one", "two"] as const;
+  const totals: Record<(typeof variants)[number], { covered: number; missing: string[] }> = {
+    original: { covered: 0, missing: [] },
+    one: { covered: 0, missing: [] },
+    two: { covered: 0, missing: [] },
+  };
+  for (const fact of EXTENDED_FACTS) {
+    const ids = corpus.facts.get(fact.id)!;
+    for (const variant of variants) {
+      const hits = searchNotes(store, {
+        projectID: corpus.projectID,
+        query: fact[variant],
+        includeHypotheses: true,
+        includeGlobal: true,
+        limit: 10,
+        hybrid: true,
+      });
+      if (hits.some((hit) => hit.note.id === ids.factID)) totals[variant].covered++;
+      else totals[variant].missing.push(`${fact.id}:${variant}`);
+    }
+  }
+  const n = EXTENDED_FACTS.length;
+  const recallOriginal = totals.original.covered / n;
+  const recallOne = totals.one.covered / n;
+  const recallTwo = totals.two.covered / n;
+  const recallMean = (recallOriginal + recallOne + recallTwo) / 3;
+  const missing = variants.flatMap((variant) => totals[variant].missing);
+  const passed = recallOriginal >= 0.9 && recallOne >= 0.8 && recallTwo >= 0.5 && recallMean >= 0.75;
+  return {
+    id: "F",
+    title: "Recuperação ampliada com sinônimos (corpus sintético)",
+    gates: [
+      gate("recall_original@10", recallOriginal, 0.9),
+      gate("recall_1_sinonimo@10", recallOne, 0.8),
+      gate("recall_2_sinonimos@10", recallTwo, 0.5),
+      gate("recall_medio@10", recallMean, 0.75),
+    ],
+    metrics: {
+      notes: corpus.notes,
+      facts: n,
+      queries: n * 3,
+      recallOriginal,
+      recallOneSynonym: recallOne,
+      recallTwoSynonyms: recallTwo,
+      recallMean,
+      missing: missing.slice(0, 20).join(",") || "nenhum",
+    },
+    passed,
+  };
+}
+
+function suiteG(store: Store, corpus: ExtendedCorpus): Suite {
+  const variants = ["original", "one", "two"] as const;
+  let total = 0;
+  let confirmedWins = 0;
+  let missing = 0;
+  let hypothesesAhead = 0;
+  for (const fact of EXTENDED_FACTS) {
+    const ids = corpus.facts.get(fact.id)!;
+    for (const variant of variants) {
+      total++;
+      const hits = searchNotes(store, {
+        projectID: corpus.projectID,
+        query: fact[variant],
+        includeHypotheses: true,
+        includeGlobal: true,
+        limit: 10,
+        hybrid: true,
+      });
+      const factRank = hits.findIndex((hit) => hit.note.id === ids.factID);
+      if (factRank < 0) {
+        missing++;
+        continue;
+      }
+      const hypRanks = ids.hypothesisIDs.map((id) => hits.findIndex((hit) => hit.note.id === id)).filter((rank) => rank >= 0);
+      const bestHypothesis = hypRanks.length ? Math.min(...hypRanks) : Infinity;
+      if (factRank < bestHypothesis) confirmedWins++;
+      else hypothesesAhead++;
+    }
+  }
+  const precision = confirmedWins / Math.max(1, total);
+  return {
+    id: "G",
+    title: "Preferência por nota confirmada diante de hipóteses concorrentes",
+    gates: [gate("confirmada_antes_da_hipotese", precision, 0.8)],
+    metrics: {
+      queries: total,
+      confirmedBeforeHypothesis: confirmedWins,
+      hypothesesBeforeConfirmed: hypothesesAhead,
+      confirmedMissing: missing,
+      precision,
+    },
+    passed: precision >= 0.8,
+  };
+}
+
 async function main(): Promise<void> {
   setupProject();
   const config = makeConfig();
+  const extendedConfig: Config = { ...config, embeddings: { ...config.embeddings, mode: "hash", dim: 512 } };
   const store = openDb(config.db);
   try {
     const turns = buildFixture();
     await ingest(store, config, turns);
+    const corpus = buildExtendedCorpus(store, extendedConfig);
 
-    const suites: Suite[] = [suiteA(store), suiteB(store, config), await suiteC(store, config), suiteD(store, config), suiteE(store)];
+    const suites: Suite[] = [suiteA(store), suiteB(store, config), await suiteC(store, config), suiteD(store, config), suiteE(store), suiteF(store, corpus), suiteG(store, corpus)];
     const passed = suites.every((suite) => suite.passed);
     const report = { version: "0.3.0", fixtureTurns: turns.length, facts: FACTS.length, passed, suites };
     if (process.argv.includes("--json")) {

@@ -5,7 +5,16 @@ import { type CheckBlock, activeChecklist } from "./checklist.ts";
 import { checkStale, staleFromCache } from "./revalidate.ts";
 import { searchNotes } from "./search.ts";
 import { openTasks } from "./tasks.ts";
+import { getProjectMap, listModuleMaps, renderMapInjection } from "../maps.ts";
+import { retrieveMultiRag } from "../rag/orchestrator.ts";
+import { renderActivePlanSection } from "../rag/planning.ts";
+import { recordRagUsage } from "../rag/telemetry.ts";
+import { agentContext, normalizeAgentRole } from "../agents.ts";
+import { buildProjectSnapshot, getLatestSnapshot, renderSnapshotCompact } from "../snapshot.ts";
+import { recordRetrievalUsage } from "./outcomes.ts";
+import { recommendStrategies, recordStrategyRecommendations } from "./strategies.ts";
 import type { EvidenceType } from "./types.ts";
+import { listAttentionCandidates, listAttentionSignals } from "./attention.ts";
 
 const PT = {
   stableTitle: "## Memória do projeto (estável)",
@@ -13,7 +22,20 @@ const PT = {
   project: "### Projeto",
   tasks: "### Tarefas abertas",
   dynamicTitle: "## Memória (adendo desta chamada)",
+  planTitle: "Plano ativo",
+  mapTitle: "Mapa do projeto",
   results: "Resultados da busca local",
+  episodicTitle: "Experiências anteriores",
+  temporalTitle: "Histórico recente",
+  codeTitle: "Código relevante",
+  documentTitle: "Documentação",
+  graphTitle: "Relações do projeto",
+  snapshotTitle: "Snapshot do projeto",
+  strategiesTitle: "Estratégias recomendadas",
+  focusTitle: "Atenção e foco",
+  specializationTitle: "Especialização (agente)",
+  adaptiveTitle: "Memória adaptativa (agente)",
+  agentDynamicTitle: "Foco dinâmico (agente)",
   attention: "Atenção",
   checklist: "Checklist aprendido",
   board: "Quadro de trabalho",
@@ -30,7 +52,20 @@ const EN = {
   project: "### Project",
   tasks: "### Open tasks",
   dynamicTitle: "## Memory (this call only)",
+  planTitle: "Active plan",
+  mapTitle: "Project map",
   results: "Local search results",
+  episodicTitle: "Past experiences",
+  temporalTitle: "Recent history",
+  codeTitle: "Relevant code",
+  documentTitle: "Documentation",
+  graphTitle: "Project relationships",
+  snapshotTitle: "Project snapshot",
+  strategiesTitle: "Recommended strategies",
+  focusTitle: "Attention and focus",
+  specializationTitle: "Specialization (agent)",
+  adaptiveTitle: "Adaptive memory (agent)",
+  agentDynamicTitle: "Dynamic focus (agent)",
   attention: "Attention",
   checklist: "Learned checklist",
   board: "Working board",
@@ -49,12 +84,23 @@ function typeLabel(note: NoteRow): string {
   return note.type;
 }
 
+function shorten(text: string, max = 160): string {
+  if (text.length <= max) return text;
+  return `${text.slice(0, max - 1).trimEnd()}…`;
+}
+
 function noteLine(note: NoteRow & { files?: string[] }, stale: boolean, withStatus = true): string {
-  const status = withStatus ? (note.status === "confirmada" ? "confirmada" : "hipótese") : "";
-  const prefix = status ? `[${status}|${typeLabel(note)}] ` : "";
-  const files = note.files?.length ? ` (${note.files.join(", ")})` : "";
+  const prefix = withStatus
+    ? note.status === "hipotese"
+      ? `[hipótese|${typeLabel(note)}] `
+      : `[${typeLabel(note)}] `
+    : "";
+  const allFiles = note.files ?? [];
+  const shownFiles = allFiles.slice(0, 2);
+  const extra = allFiles.length > shownFiles.length ? ` +${allFiles.length - shownFiles.length}` : "";
+  const files = shownFiles.length ? ` (${shownFiles.join(", ")}${extra})` : "";
   const flag = stale ? " [revalidar]" : "";
-  return `- ${prefix}${note.statement}${files}${flag}`;
+  return `- ${prefix}${shorten(note.statement)}${files}${flag}`;
 }
 
 function noteFilePaths(store: Store, noteID: string): string[] {
@@ -82,9 +128,9 @@ export function stableNotes(store: Store, projectID: string): { preferences: Not
   const notes = store.all<NoteRow>(
     `SELECT * FROM notes
       WHERE valid = 1 AND status = 'confirmada' AND (project_id = ? OR scope = 'global')
-      ORDER BY importance DESC, updated_at DESC
+      ORDER BY (project_id = ?) DESC, importance DESC, updated_at DESC
       LIMIT 400`,
-    [projectID],
+    [projectID, projectID],
   );
   return {
     preferences: notes.filter((note) => note.type === "preferencia"),
@@ -97,22 +143,36 @@ export function buildStableBlock(store: Store, project: ProjectRow, config: Conf
   const { preferences, facts } = stableNotes(store, project.id);
   const tasks = openTasks(store, project.id, 20);
   const lines: string[] = [t.stableTitle];
+  const totalBudget = config.injection.stableTokens > 0 ? config.injection.stableTokens : Infinity;
+  let used = estimateTokens(t.stableTitle) + estimateTokens(t.rules);
+
+  const appendSection = (budget: number, header: string, sectionLines: string[]): void => {
+    if (budget <= 0 || sectionLines.length === 0) return;
+    const remaining = totalBudget - used;
+    if (remaining <= estimateTokens(header)) return;
+    const effectiveBudget = Math.min(budget, remaining);
+    const section = appendLines(effectiveBudget, header, sectionLines);
+    if (section.length === 0) return;
+    lines.push(...section);
+    for (const line of section) used += estimateTokens(line);
+  };
 
   const prefLines = preferences
     .slice(0, 24)
-    .map((note) => noteLine(withFiles(store, note), false, note.status === "confirmada"));
-  lines.push(...appendLines(config.injection.preferenceTokens, t.preferences, prefLines));
+    .map((note) => noteLine(withFiles(store, note), false, true));
+  appendSection(config.injection.preferenceTokens, t.preferences, prefLines);
 
   const factLines = facts
     .slice(0, 60)
-    .map((note) => noteLine(withFiles(store, note), false, note.status === "confirmada"));
-  lines.push(...appendLines(config.injection.projectTokens, t.project, factLines));
+    .map((note) => noteLine(withFiles(store, note), false, true));
+  appendSection(config.injection.projectTokens, t.project, factLines);
 
   const taskLines = tasks
     .slice(0, 12)
-    .map((task) => `- ${task.title}${task.next_steps ? ` — ${task.next_steps}` : ""}`);
-  lines.push(...appendLines(config.injection.taskTokens, t.tasks, taskLines));
+    .map((task) => `- ${shorten(task.title, 120)}${task.next_steps ? ` — ${shorten(task.next_steps, 120)}` : ""}`);
+  appendSection(config.injection.taskTokens, t.tasks, taskLines);
 
+  lines.push("", t.rules);
   return lines.join("\n");
 }
 
@@ -127,12 +187,16 @@ export interface DynamicInput {
   /** Stable block already in the prompt; notes it contains are not repeated in the addendum. */
   stableText?: string;
   hybrid?: boolean;
+  compact?: boolean;
+  agent?: string;
+  forceSnapshot?: boolean;
 }
 
 export interface DynamicBlock {
   text: string;
   noteIDs: string[];
   checklistIDs: string[];
+  strategyIDs: string[];
   hash: string;
   tokens: number;
 }
@@ -140,56 +204,276 @@ export interface DynamicBlock {
 export function buildDynamicBlock(store: Store, input: DynamicInput, config: Config): DynamicBlock {
   const t = labels(config.locale);
   const query = input.query ?? input.slot?.user_text ?? "";
-  const noteIDs = new Set<string>();
-  const lines: string[] = [t.dynamicTitle];
+  const exposedNoteIDs = new Set<string>();
+  const checklistIDs: string[] = [];
+  const strategyIDs: string[] = [];
+  const capTokens =
+    config.rag?.enabled === false
+      ? config.injection.dynamicTokens
+      : Math.min(config.injection.dynamicTokens, config.rag?.maxContextTokens || config.injection.dynamicTokens);
+  const maxChars = Math.max(0, capTokens * 4);
+  const out: string[] = [t.dynamicTitle];
+  let usedChars = t.dynamicTitle.length;
+  let ceiling = maxChars;
+  const costOf = (lines: string[]): number => lines.reduce((total, line) => total + 1 + line.length, 0);
+  const pushLines = (lines: string[]): void => {
+    for (const line of lines) {
+      out.push(line);
+      usedChars += 1 + line.length;
+    }
+  };
+  const canAdd = (lines: string[]): boolean => usedChars + costOf(lines) <= ceiling;
+  const appendBlock = (title: string, body: string): boolean => {
+    if (!body) return false;
+    const lines = ["", title, body];
+    if (!canAdd(lines)) return false;
+    pushLines(lines);
+    return true;
+  };
+  interface BudgetLine {
+    text: string;
+    onInclude?: () => void;
+  }
+  const appendLinesSection = (title: string, entries: BudgetLine[]): void => {
+    if (entries.length === 0) return;
+    if (usedChars + 2 + title.length + 1 + entries[0]!.text.length > ceiling) return;
+    pushLines(["", title]);
+    for (const entry of entries) {
+      if (usedChars + 1 + entry.text.length > ceiling) break;
+      pushLines([entry.text]);
+      entry.onInclude?.();
+    }
+  };
 
-  let hits: NoteRow[] = [];
-  const candidateIDs = input.reflexNoteIDs ?? [];
-  if (candidateIDs.length > 0) {
-    hits = candidateIDs
-      .map((id) => store.get<NoteRow>("SELECT * FROM notes WHERE id = ? AND valid = 1", [id]))
-      .filter((note): note is NoteRow => Boolean(note));
-  } else if (input.slot) {
+  let reflexIDs = input.reflexNoteIDs ?? [];
+  if (reflexIDs.length === 0 && input.slot) {
     try {
-      const ids = JSON.parse(input.slot.reflex_json) as string[];
-      if (Array.isArray(ids) && ids.length > 0) {
-        hits = ids
-          .map((id) => store.get<NoteRow>("SELECT * FROM notes WHERE id = ? AND valid = 1", [id]))
-          .filter((note): note is NoteRow => Boolean(note));
-      }
+      const parsed = JSON.parse(input.slot.reflex_json) as string[];
+      if (Array.isArray(parsed)) reflexIDs = parsed;
     } catch {
-      hits = [];
+      reflexIDs = [];
     }
   }
-  if (hits.length === 0 && query) {
-    hits = searchNotes(store, {
-      projectID: input.project.id,
-      query,
-      includeHypotheses: true,
-      includeGlobal: true,
-      limit: 12,
-      hybrid: input.hybrid ?? false,
-    }).map((hit) => hit.note);
+  const rag = retrieveMultiRag(store, config, {
+    projectID: input.project.id,
+    projectDir: input.project.directory,
+    query,
+    stableText: input.stableText,
+    head: input.head,
+    hybrid: input.hybrid,
+    reflexNoteIDs: reflexIDs,
+  });
+
+  if (rag.selected.length > 0) recordRagUsage(store, input.project.id, rag.channels);
+  const agentCtx = agentContext(store, config, {
+    projectID: input.project.id,
+    sessionID: input.session.id,
+    agent: input.agent,
+    query,
+  });
+
+  // Reserve space for the active plan essentials before optional sections.
+  const desiredPlanChars = Math.max(200, (config.injection.planTokens ?? 180) * 4);
+  const planOverhead = 3 + t.planTitle.length;
+  const planBodyMax = Math.min(desiredPlanChars, Math.max(0, maxChars - t.dynamicTitle.length - planOverhead));
+  const activePlan =
+    planBodyMax > 0
+      ? renderActivePlanSection({
+          store,
+          projectID: input.project.id,
+          stableText: input.stableText,
+          maxChars: planBodyMax,
+        })
+      : undefined;
+  const planBlockLines = activePlan ? ["", t.planTitle, activePlan.text] : [];
+  const planCost = costOf(planBlockLines);
+  ceiling = Math.max(t.dynamicTitle.length, maxChars - planCost);
+
+  appendBlock(t.specializationTitle, agentCtx.specialization);
+  appendBlock(t.adaptiveTitle, agentCtx.adaptive);
+  appendBlock(t.agentDynamicTitle, agentCtx.dynamic.text);
+  if (config.snapshot?.enabled && config.snapshot.includeInInject) {
+    try {
+      const built = buildProjectSnapshot(store, input.project.id);
+      const snapshot = built?.snapshot ?? getLatestSnapshot(store, input.project.id);
+      if (snapshot) {
+        const injected = store.get<{ version_injected: number; turn_count: number }>(
+          "SELECT version_injected, turn_count FROM session_snapshot_state WHERE session_id = ?",
+          [input.session.id],
+        );
+        const versionKnown = Boolean(injected && injected.version_injected >= snapshot.version);
+        const turnLimit = config.snapshot.reinjectAfterTurns ?? 0;
+        const turnLimitReached = Boolean(versionKnown && turnLimit > 0 && (injected?.turn_count ?? 0) + 1 >= turnLimit);
+        const alreadyInjected =
+          config.snapshot.injectWhenChanged !== false &&
+          versionKnown &&
+          !input.forceSnapshot &&
+          !turnLimitReached;
+        if (!alreadyInjected) {
+          const role = normalizeAgentRole(input.agent);
+          const budget = input.compact
+            ? Math.min(config.snapshot.compactTokens ?? 220, 180)
+            : (config.snapshot.executiveTokens ?? 420);
+          const snapshotText = renderSnapshotCompact(snapshot, role, budget);
+          if (snapshotText && appendBlock(t.snapshotTitle, snapshotText)) {
+            store.run(
+              `INSERT INTO session_snapshot_state(session_id, project_id, version_injected, turn_count, updated_at)
+               VALUES(?, ?, ?, 0, ?)
+               ON CONFLICT(session_id) DO UPDATE SET project_id = excluded.project_id,
+                 version_injected = excluded.version_injected, turn_count = 0, updated_at = excluded.updated_at`,
+              [input.session.id, input.project.id, snapshot.version, now()],
+            );
+          }
+        } else if (injected) {
+          store.run(
+            "UPDATE session_snapshot_state SET turn_count = turn_count + 1, updated_at = ? WHERE session_id = ?",
+            [now(), input.session.id],
+          );
+        }
+      }
+    } catch {
+      // snapshot nunca deve bloquear a injeção
+    }
+  }
+  if ((config.agents?.strategiesTokens ?? 140) > 0) {
+    // Estratégias validadas entram como recomendação curta e auditável (sem alterar identidade/permissões).
+    const role = normalizeAgentRole(input.agent);
+    const budget = config.agents?.strategiesTokens ?? 140;
+    const recs = recommendStrategies(store, input.project.id, { role, query, limit: 3 });
+    const entries: BudgetLine[] = [];
+    let used = 0;
+    for (const rec of recs) {
+      const line = `- ${rec.title}: ${rec.description.slice(0, 140)} (${rec.reason})`;
+      if (used + line.length > Math.max(120, budget * 4)) break;
+      entries.push({
+        text: line,
+        onInclude: () => {
+          strategyIDs.push(rec.id);
+        },
+      });
+      used += line.length + 1;
+    }
+    appendLinesSection(t.strategiesTitle, entries);
+  }
+  if (config.attention?.enabled !== false) {
+    try {
+      const role = input.agent ?? "software-engineer";
+      const focusRow = store.get<{
+        state: string;
+        active_work_id: string | null;
+        active_progress: number;
+        exploration_count: number;
+        reassess_without_progress: number;
+      }>(
+        "SELECT state, active_work_id, active_progress, exploration_count, reassess_without_progress FROM attention_states WHERE project_id = ? AND session_id = ? AND agent = ?",
+        [input.project.id, input.session.id, role],
+      );
+      const signals = listAttentionSignals(store, input.project.id, {
+        sessionID: input.session.id,
+        agent: role,
+        status: "pendente",
+        limit: 5,
+      });
+      if ((focusRow && (focusRow.active_work_id || focusRow.state !== "OBSERVE")) || signals.length > 0) {
+        const focusLines: string[] = [];
+        if (focusRow && (focusRow.active_work_id || focusRow.state !== "OBSERVE")) {
+          const candidateList = listAttentionCandidates(store, config, {
+            projectID: input.project.id,
+            sessionID: input.session.id,
+            agent: role,
+          });
+          focusLines.push(
+            `estado=${focusRow.state} · foco=${focusRow.active_work_id ?? "(nenhum)"} · progresso=${Math.round((focusRow.active_progress ?? 0) * 100)}% · exploração=${focusRow.exploration_count} · sem-progresso=${focusRow.reassess_without_progress}`,
+          );
+          focusLines.push(...candidateList.slice(0, 3).map((c) => `- [${c.score}] ${c.title} (${c.reason})`));
+        }
+        for (const signal of signals.slice(0, 3)) {
+          focusLines.push(`- sinal [${signal.severity}] ${signal.kind}: ${signal.message}`);
+        }
+        appendLinesSection(
+          t.focusTitle,
+          focusLines.map((line) => ({ text: line })),
+        );
+      }
+    } catch {
+      // atenção é acessória; nunca deve bloquear a injeção
+    }
   }
 
-  const budget = { remaining: 10 };
-  const rendered: string[] = [];
-  let used = estimateTokens(t.dynamicTitle) + estimateTokens(t.results);
-  for (const note of hits.slice(0, 12)) {
-    if (input.stableText?.includes(note.statement)) continue;
-    const full = withFiles(store, note);
-    const stale = checkStale(store, note, input.project.directory, input.head ?? "", budget).stale;
-    const line = noteLine(full, stale, true);
-    const cost = estimateTokens(line);
-    if (used + cost > config.injection.dynamicTokens * 0.55) break;
-    rendered.push(line);
-    used += cost;
-    noteIDs.add(note.id);
+  // The reserved plan block is always appended whole; optional prefix cannot consume its space.
+  ceiling = maxChars;
+  if (activePlan && planBlockLines.length > 0 && canAdd(planBlockLines)) {
+    pushLines(planBlockLines);
+    for (const id of activePlan.noteIDs) exposedNoteIDs.add(id);
   }
-  if (rendered.length > 0) lines.push("", t.results, ...rendered);
 
-  const attentionLines: string[] = [];
-  if (input.attention) attentionLines.push(input.attention);
+  const projectMap = getProjectMap(store, input.project.id);
+  if (projectMap) {
+    const moduleMaps = listModuleMaps(store, input.project.id);
+    let mapText = renderMapInjection(projectMap, moduleMaps, query);
+    const mapMaxChars = Math.max(200, (config.map?.injectTokens ?? 180) * 4);
+    if (mapText.length > mapMaxChars) mapText = `${mapText.slice(0, mapMaxChars - 1).trimEnd()}…`;
+    if (mapText) appendBlock(t.mapTitle, mapText);
+  }
+  const semItems = (rag.selectedByChannel.semantic ?? []).filter((item) => !exposedNoteIDs.has(item.entityID));
+  const maxHypotheses = Math.max(0, config.injection.maxHypotheses ?? 2);
+  let hypothesesShown = 0;
+  appendLinesSection(
+    t.results,
+    semItems.map((item) => ({
+      text: item.text,
+      onInclude: () => {
+        exposedNoteIDs.add(item.entityID);
+        if (item.status === "hipotese") hypothesesShown++;
+      },
+    })),
+  );
+  const procItems = rag.selectedByChannel.procedural ?? [];
+  appendLinesSection(
+    t.checklist,
+    procItems.map((item) => ({
+      text: item.text,
+      onInclude: () => {
+        if (item.pointers.checklistID) checklistIDs.push(item.pointers.checklistID);
+      },
+    })),
+  );
+  const epItems = rag.selectedByChannel.episodic ?? [];
+  appendLinesSection(
+    t.episodicTitle,
+    epItems.map((item) => ({ text: item.text })),
+  );
+  const temporalItems = rag.selectedByChannel.temporal ?? [];
+  appendLinesSection(
+    t.temporalTitle,
+    temporalItems.map((item) => ({ text: item.text })),
+  );
+  const codeItems = rag.selectedByChannel.code ?? [];
+  appendLinesSection(
+    t.codeTitle,
+    codeItems.map((item) => ({ text: item.text })),
+  );
+  const docItems = rag.selectedByChannel.document ?? [];
+  appendLinesSection(
+    t.documentTitle,
+    docItems.map((item) => ({ text: item.text })),
+  );
+  const graphItems = rag.selectedByChannel.graph ?? [];
+  appendLinesSection(
+    t.graphTitle,
+    graphItems.map((item) => ({
+      text: item.text,
+      onInclude: () => {
+        for (const id of item.pointers.noteIDs ?? []) exposedNoteIDs.add(id);
+        if (item.pointers.checklistID) checklistIDs.push(item.pointers.checklistID);
+      },
+    })),
+  );
+
+  const attentionEntries: BudgetLine[] = [];
+  if (input.attention) attentionEntries.push({ text: input.attention });
+  const triggerSeen = new Set<string>();
+  let hypothesesPlanned = hypothesesShown;
   const triggers = store.all<{ note_ids: string }>(
     "SELECT note_ids FROM trigger_events WHERE session_id = ? AND outcome = 'pendente' ORDER BY ts DESC LIMIT 3",
     [input.session.id],
@@ -199,37 +483,50 @@ export function buildDynamicBlock(store: Store, input: DynamicInput, config: Con
       const ids = JSON.parse(trigger.note_ids) as string[];
       for (const id of ids) {
         const note = store.get<NoteRow>("SELECT * FROM notes WHERE id = ? AND valid = 1", [id]);
-        if (!note || noteIDs.has(note.id)) continue;
+        if (!note || exposedNoteIDs.has(note.id) || triggerSeen.has(note.id)) continue;
         if (input.stableText?.includes(note.statement)) continue;
+        if (note.status === "hipotese" && hypothesesPlanned >= maxHypotheses) continue;
         const stale = staleFromCache(store, note.id, input.head ?? "");
-        attentionLines.push(noteLine(withFiles(store, note), stale));
-        noteIDs.add(note.id);
+        const line = noteLine(withFiles(store, note), stale);
+        triggerSeen.add(note.id);
+        if (note.status === "hipotese") hypothesesPlanned++;
+        attentionEntries.push({
+          text: line,
+          onInclude: () => {
+            exposedNoteIDs.add(note.id);
+            if (note.status === "hipotese") hypothesesShown++;
+          },
+        });
       }
     } catch {
       // ignore malformed payload
     }
   }
-  if (attentionLines.length > 0) lines.push("", t.attention, ...attentionLines);
-
-  const checks = activeChecklist(store, input.project.id, 7);
-  const checklistIDs = checks.map((check) => check.id);
-  if (checks.length > 0) {
-    lines.push("", t.checklist);
-    for (const check of checks) lines.push(`- ${check.instruction}${check.trigger ? ` _(quando: ${check.trigger})_` : ""}`);
-  }
+  appendLinesSection(t.attention, attentionEntries);
 
   const board = store.get<{ content: string }>(
     "SELECT content FROM whiteboard WHERE project_id = ? AND session_id = ?",
     [input.project.id, input.session.id],
   );
   if (board?.content.trim()) {
-    lines.push("", t.board, board.content.trim().slice(0, config.injection.whiteboardTokens * 4));
+    const boardHeader = 3 + t.board.length;
+    const remainingChars = Math.min(
+      config.injection.whiteboardTokens * 4,
+      Math.max(0, maxChars - usedChars - boardHeader),
+    );
+    if (remainingChars > 20) pushLines(["", t.board, board.content.trim().slice(0, remainingChars)]);
   }
 
-  if (lines.length === 1) return { text: "", noteIDs: [], checklistIDs: [], hash: "", tokens: 0 };
-  lines.push("", t.rules);
-  const text = lines.join("\n");
-  return { text, noteIDs: [...noteIDs], checklistIDs, hash: shortHash(text), tokens: estimateTokens(text) };
+  if (out.length === 1) return { text: "", noteIDs: [], checklistIDs: [], strategyIDs: [], hash: "", tokens: 0 };
+  const text = out.join("\n");
+  return {
+    text,
+    noteIDs: [...exposedNoteIDs],
+    checklistIDs: [...new Set(checklistIDs)],
+    strategyIDs: [...new Set(strategyIDs)],
+    hash: shortHash(text),
+    tokens: estimateTokens(text),
+  };
 }
 
 export interface InjectResult {
@@ -239,10 +536,39 @@ export interface InjectResult {
 }
 
 export function inject(store: Store, input: DynamicInput, config: Config): InjectResult {
+  const effectiveConfig: Config = input.compact
+    ? {
+        ...config,
+        injection: {
+          ...config.injection,
+          stableTokens: Math.min(config.injection.stableTokens, 350),
+          planTokens: Math.min(config.injection.planTokens, 120),
+          whiteboardTokens: Math.min(config.injection.whiteboardTokens, 300),
+        },
+        rag: {
+          ...config.rag,
+          maxContextTokens: Math.min(config.rag?.maxContextTokens ?? config.injection.dynamicTokens, 450),
+          maxItemsPerChannel: Math.min(config.rag?.maxItemsPerChannel ?? 4, 2),
+        },
+        agents: {
+          adaptiveTokens: Math.min(config.agents?.adaptiveTokens ?? 220, 120),
+          dynamicTokens: Math.min(config.agents?.dynamicTokens ?? 180, 100),
+          specializationTokens: Math.min(config.agents?.specializationTokens ?? 180, 100),
+          strategiesTokens: Math.min(config.agents?.strategiesTokens ?? 140, 100),
+        },
+        snapshot: config.snapshot
+          ? {
+              ...config.snapshot,
+              executiveTokens: Math.min(config.snapshot.executiveTokens ?? 420, 220),
+              compactTokens: Math.min(config.snapshot.compactTokens ?? 220, 140),
+            }
+          : config.snapshot,
+      }
+    : config;
   let stableText = input.session.stable_text;
   let frozen = true;
   if (stableText === null) {
-    stableText = buildStableBlock(store, input.project, config);
+    stableText = buildStableBlock(store, input.project, effectiveConfig);
     frozen = false;
     const hash = shortHash(stableText);
     store.run("UPDATE sessions SET stable_text = ?, stable_hash = ?, stable_tokens = ? WHERE id = ?", [
@@ -253,7 +579,26 @@ export function inject(store: Store, input: DynamicInput, config: Config): Injec
     ]);
     input.session = { ...input.session, stable_text: stableText, stable_hash: hash };
   }
-  const dynamic = buildDynamicBlock(store, { ...input, stableText }, config);
+  const dynamic = buildDynamicBlock(store, { ...input, stableText }, effectiveConfig);
+  if (dynamic.noteIDs.length > 0 || dynamic.checklistIDs.length > 0 || dynamic.strategyIDs.length > 0) {
+    try {
+      recordRetrievalUsage(store, {
+        projectID: input.project.id,
+        sessionID: input.session.id,
+        slotID: input.slot?.id ?? null,
+        noteIDs: dynamic.noteIDs,
+        checklistIDs: dynamic.checklistIDs,
+        strategyIDs: dynamic.strategyIDs,
+      });
+      recordStrategyRecommendations(store, {
+        projectID: input.project.id,
+        sessionID: input.session.id,
+        strategyIDs: dynamic.strategyIDs,
+      });
+    } catch {
+      // atribuição de utilidade é complementar e nunca deve bloquear a injeção
+    }
+  }
   return {
     stable: {
       text: stableText,
@@ -299,6 +644,16 @@ export function workingState(store: Store, projectID: string, sessionID: string)
   if (tasks.length) lines.push(`Próximos passos: ${tasks.map((task) => `${task.title}${task.next_steps ? ` (${task.next_steps})` : ""}`).join("; ")}`);
   if (files.size) lines.push(`Arquivos em edição: ${[...files].slice(0, 12).join(", ")}`);
   if (errors.length) lines.push(`Erros recentes: ${errors.slice(0, 4).join(" | ")}`);
+  try {
+    const built = buildProjectSnapshot(store, projectID);
+    const snapshot = built?.snapshot ?? getLatestSnapshot(store, projectID);
+    if (snapshot) {
+      const snapshotText = renderSnapshotCompact(snapshot, "software-engineer", 180);
+      if (snapshotText) lines.push(`Snapshot: ${snapshotText}`);
+    }
+  } catch {
+    // snapshot é complementar ao estado de trabalho
+  }
   lines.push(`Projeto: ${project?.name ?? projectID}. Preserve as decisões e correções do usuário registradas na memória.`);
   return lines.join("\n");
 }

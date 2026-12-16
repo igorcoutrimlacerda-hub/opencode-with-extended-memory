@@ -62,6 +62,7 @@ export default Plugin.define({
 
     const manager = new MemdManager(config);
     const pending = new Map<string, PendingTurn>();
+    const reinjectSnapshot = new Set<string>();
     const sessions = new Map<string, { at: number; info: SessionLite }>();
     const controller = new AbortController();
 
@@ -117,7 +118,7 @@ export default Plugin.define({
       if (!config.inject) return;
       const sessionID = String(event.sessionID);
       const session = await sessionInfo(sessionID);
-      if (!session || session.parentID) return;
+      if (!session) return;
       const project = projectOf(session);
       if (!project) return;
       const target = event as unknown as InjectionTarget;
@@ -128,6 +129,53 @@ export default Plugin.define({
       const client = await wake();
       if (!client) {
         debug("context sem cliente memd");
+        return;
+      }
+
+      const isWriter = !session.parentID && session.agent === "software-engineer";
+      if (!isWriter) {
+        // Subagents and unknown/non-canonical agents are read-only: inject context, never record turns or issue writer capability.
+        try {
+          const injection = await client.inject({
+            project,
+            sessionID,
+            query: userText,
+            hybrid: true,
+            compact: Boolean(session.parentID),
+            agent: session.agent,
+            forceSnapshot: reinjectSnapshot.has(sessionID),
+          });
+          applyInjection(target, injection);
+          if (reinjectSnapshot.has(sessionID)) reinjectSnapshot.delete(sessionID);
+          debug(
+            `context read-only inject agent=${session.agent ?? "desconhecido"} subagent=${Boolean(session.parentID)} stable=${injection.stable.tokens} dynamic=${injection.dynamic.tokens}`,
+          );
+        } catch (error) {
+          debug(`context read-only inject ERRO ${(error as Error).message}`);
+        }
+        return;
+      }
+
+      const capabilityOK = await client
+        .ensureWriterCapability({ sessionID, agent: session.agent, projectID: project.id, parentID: session.parentID })
+        .catch(() => false);
+      if (!capabilityOK) {
+        log("escrita de memória não autorizada para esta sessão; seguindo somente leitura");
+        try {
+          const injection = await client.inject({
+            project,
+            sessionID,
+            query: userText,
+            hybrid: true,
+            compact: true,
+            agent: session.agent,
+            forceSnapshot: reinjectSnapshot.has(sessionID),
+          });
+          applyInjection(target, injection);
+          reinjectSnapshot.delete(sessionID);
+        } catch (error) {
+          debug(`context fallback read-only ERRO ${(error as Error).message}`);
+        }
         return;
       }
 
@@ -176,7 +224,11 @@ export default Plugin.define({
             slotID: state.slotID,
             query: userText,
             attention: state.attention,
+            hybrid: true,
+            agent: session.agent,
+            forceSnapshot: reinjectSnapshot.has(sessionID),
           });
+          reinjectSnapshot.delete(sessionID);
           debug(`context inject stable=${state.injection.stable.tokens} dynamic=${state.injection.dynamic.tokens}`);
         } catch (error) {
           log(`injeção indisponível: ${(error as Error).message}`);
@@ -188,16 +240,27 @@ export default Plugin.define({
       debug(`context aplicado system=${target.system.length} mensagens=${target.messages.length}`);
     });
 
+    await ctx.session.hook("compaction", async (event) => {
+      const sessionID = String((event as unknown as { sessionID?: string }).sessionID ?? "");
+      if (!sessionID) return;
+      reinjectSnapshot.add(sessionID);
+      debug(`compaction session=${sessionID}: snapshot será reinjetado no próximo contexto`);
+    });
+
     await ctx.session.hook("experimental.idle", async (event) => {
       debug(`idle session=${String(event.sessionID)} background=${event.background?.length ?? -1}`);
       if (event.background.length > 0) return;
       const sessionID = String(event.sessionID);
       const session = await sessionInfo(sessionID);
-      if (!session || session.parentID) return;
+      if (!session || session.parentID || session.agent !== "software-engineer") return;
       const project = projectOf(session);
       if (!project) return;
       const client = await wake();
       if (!client) return;
+      const capabilityOK = await client
+        .ensureWriterCapability({ sessionID, agent: session.agent, projectID: project.id, parentID: session.parentID })
+        .catch(() => false);
+      if (!capabilityOK) return;
 
       let stored: readonly StoredMessageLike[];
       try {
@@ -275,6 +338,15 @@ export default Plugin.define({
             {
               const tokens = (data.tokens as Record<string, unknown> | undefined) ?? {};
               const cache = (tokens.cache as Record<string, unknown> | undefined) ?? {};
+              const model = (data.model as Record<string, unknown> | undefined) ?? {};
+              const providerID =
+                typeof data.providerID === "string"
+                  ? data.providerID
+                  : typeof model.providerID === "string"
+                    ? model.providerID
+                    : "";
+              const modelID =
+                typeof data.modelID === "string" ? data.modelID : typeof model.id === "string" ? model.id : "";
               void client
                 .telemetry({
                   id: `step_${event.id ?? data.assistantMessageID ?? Date.now()}`,
@@ -284,6 +356,8 @@ export default Plugin.define({
                   projectID: project?.id,
                   ts: event.created,
                   messageID: data.assistantMessageID,
+                  providerID,
+                  modelID,
                   cost: data.cost,
                   finish: data.finish,
                   tokens: {
@@ -304,12 +378,32 @@ export default Plugin.define({
     }
 
     await ctx.tool.hook("execute.after", async (event) => {
-      if (event.status !== "error") return;
       const sessionID = String(event.sessionID);
+      const client = manager.current() ?? (await wake());
+      if (client) {
+        const project = await projectForSession(deps, sessionID).catch(() => undefined);
+        if (project && !String(event.tool).startsWith("memory_")) {
+          const raw = event as unknown as { result?: unknown; error?: { message?: string } };
+          const snapshot = gitSnapshot(project.directory);
+          await client
+            .recordEvidence({
+              project,
+              sessionID,
+              tool: String(event.tool),
+              status: String(event.status),
+              agent: typeof event.agent === "string" ? event.agent : undefined,
+              input: event.input,
+              output: event.status === "error" ? raw.error ?? null : raw.result ?? null,
+              branch: snapshot.branch,
+              commitSha: snapshot.commit,
+            })
+            .catch(() => undefined);
+        }
+      }
+      if (event.status !== "error") return;
       const last = attentionAt.get(sessionID) ?? 0;
       if (Date.now() - last < 15_000) return;
       attentionAt.set(sessionID, Date.now());
-      const client = manager.current();
       if (!client) return;
       const project = await projectForSession(deps, sessionID);
       if (!project) return;

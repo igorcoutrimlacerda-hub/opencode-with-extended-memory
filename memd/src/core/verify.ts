@@ -1,7 +1,7 @@
 import { existsSync, statSync } from "node:fs";
 import { isAbsolute, join, normalize, relative } from "node:path";
 import type { SlotRow } from "../db.ts";
-import { normalizeWs } from "../util.ts";
+import { contentTerms, normalizeWs } from "../util.ts";
 import type { EvidenceType, NoteStatus, NoteType, ToolAction } from "./types.ts";
 
 export const TEST_COMMAND =
@@ -93,10 +93,70 @@ export function locateEvidence(slot: SlotRow, evidence: string): EvidenceLocatio
  */
 export function classifyStatus(type: NoteType, evidenceType: EvidenceType): NoteStatus {
   if (type === "licao") return "hipotese";
-  if (evidenceType === "usuario") return "confirmada";
-  if (evidenceType === "teste") return "confirmada";
-  if (evidenceType === "ferramenta") return "confirmada";
+  // Operational rules/preferences/commands need user authority; observed tool/test output cannot impose rules.
+  if (type === "preferencia" || type === "restricao" || type === "comando") {
+    return evidenceType === "usuario" ? "confirmada" : "hipotese";
+  }
+  if (evidenceType === "usuario" || evidenceType === "teste" || evidenceType === "ferramenta") return "confirmada";
   return "hipotese";
+}
+
+export function authorityOf(evidenceType: EvidenceType): "usuario" | "observado" | "modelo" {
+  if (evidenceType === "usuario") return "usuario";
+  if (evidenceType === "assistente") return "modelo";
+  return "observado";
+}
+
+const SUPPORT_IGNORE = new Set([
+  "usa", "usar", "use", "usou", "aplica", "aplicam", "uso", "faz", "fazer", "feito", "foi", "ser", "estar", "esta", "estao",
+  "tem", "ter", "tinha", "pode", "podem", "deve", "devem", "processa", "processar", "maximo", "minimo", "todos", "todas",
+  "novo", "nova", "novos", "novas", "mais", "muito", "pouco", "aqui", "onde", "quando", "como", "qual", "quais",
+]);
+
+function termSupported(term: string, tokens: string[]): boolean {
+  for (const token of tokens) {
+    if (token === term) return true;
+    if (token.startsWith(term) || term.startsWith(token)) return true;
+    if (term.length >= 4 && token.length >= 4) {
+      let common = 0;
+      while (common < term.length && common < token.length && term[common] === token[common]) common++;
+      if (common >= Math.max(4, Math.floor(Math.min(term.length, token.length) / 2))) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Validation dimension separate from provenance: checks whether the statement introduces
+ * concepts/negation not supported by the recorded turn. One missing synonym is tolerated
+ * as "parcial"; two or more missing concepts (or new negation) are unsupported.
+ */
+export function supportCheck(statement: string, slot: SlotRow): { ok: boolean; support: "suportada" | "parcial"; missing: string[] } {
+  const full = fullSlotText(slot);
+  const tokens = contentTerms(full, 500);
+  const statementTerms = contentTerms(statement, 40).filter((term) => !SUPPORT_IGNORE.has(term));
+  const missing = statementTerms.filter((term) => !termSupported(term, tokens));
+  const negRe = /\b(n[aã]o|nunca|jamais|evite|sem)\b/i;
+  // Confere valor (números/unidades) e polaridade/negação no trecho mais relacionado, não só a presença literal.
+  const valueRe = /\b\d+(?:[.,]\d+)?\s*(?:%|por\s*cento|dias?|horas?|minutos?|segundos?|semanas?|meses?|anos?|vezes?)?/gi;
+  const compact = (text: string) => normalizeWs(text.toLowerCase()).replace(/,/g, ".").replace(/\s+/g, "");
+  const fullCompact = compact(full);
+  const statementValues = [...new Set((statement.match(valueRe) ?? []).map((item) => compact(item)))];
+  const missingValues = statementValues.filter((value) => !fullCompact.includes(value));
+  const hardConflicts = missingValues.map((value) => `valor:${value}`);
+  const sentences = full.split(/[.!?;\n]+/).map((item) => item.trim()).filter(Boolean);
+  const bestSentence = sentences
+    .map((sentence) => ({
+      sentence,
+      overlap: contentTerms(sentence, 50).filter((term) => statementTerms.includes(term)).length,
+    }))
+    .sort((a, b) => b.overlap - a.overlap)[0];
+  const relevantText = bestSentence && bestSentence.overlap > 0 ? bestSentence.sentence : full;
+  const polarityConflict = negRe.test(statement) !== negRe.test(relevantText);
+  if (polarityConflict) hardConflicts.push("polaridade:negacao");
+  const allMissing = [...missing, ...hardConflicts];
+  const ok = missing.length <= 1 && hardConflicts.length === 0;
+  return { ok, support: allMissing.length === 0 ? "suportada" : "parcial", missing: allMissing };
 }
 
 /** Independent confirmation: another source turn with another evidence type or episode. */

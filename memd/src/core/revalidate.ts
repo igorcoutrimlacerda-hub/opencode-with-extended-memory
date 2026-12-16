@@ -1,5 +1,5 @@
 import type { NoteRow, Store } from "../db.ts";
-import { gitChangedFiles, now } from "../util.ts";
+import { gitChangedFiles, gitWorkingTreeDirty, now } from "../util.ts";
 
 export interface Staleness {
   stale: boolean;
@@ -18,6 +18,9 @@ export function checkStale(
     note.id,
   ]);
   if (files.length === 0) return { stale: false, checked: false };
+  const paths = files.map((file) => file.path);
+  // Working-tree changes are not tied to HEAD; never trust a HEAD-only cache while files are dirty.
+  if (gitWorkingTreeDirty(directory, paths)) return { stale: true, checked: true };
   const cached = store.get<{ changed: number | null }>(
     "SELECT changed FROM revalidate_cache WHERE note_id = ? AND head_sha = ?",
     [note.id, head],
@@ -25,7 +28,7 @@ export function checkStale(
   if (cached) return { stale: cached.changed === 1, checked: true };
   budget.remaining--;
   const commit = files.find((file) => file.commit_sha)?.commit_sha ?? "";
-  const changed = gitChangedFiles(directory, commit, files.map((file) => file.path));
+  const changed = gitChangedFiles(directory, commit, paths);
   if (changed === undefined) return { stale: false, checked: false };
   store.run(
     "INSERT INTO revalidate_cache(note_id, head_sha, changed, checked_at) VALUES(?, ?, ?, ?) ON CONFLICT(note_id, head_sha) DO UPDATE SET changed = excluded.changed, checked_at = excluded.checked_at",

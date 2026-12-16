@@ -52,10 +52,24 @@ api() {
   [ -f "$TOKEN_FILE" ] && token="$(cat "$TOKEN_FILE")"
   local url
   url="$(run_bun -e 'try { const s = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); console.log(`http://${s.host || "127.0.0.1"}:${s.port || 7099}`) } catch { console.log("http://127.0.0.1:7099") }' "$SERVICE")"
-  if [ -n "$body" ]; then
-    curl -sS -X "$method" -H "authorization: Bearer $token" -H 'content-type: application/json' -d "$body" "$url$path"
+  local capability=""
+  if [ "$method" = "POST" ] && [ "$path" != "/v1/capability/issue" ]; then
+    local issued
+    issued="$(curl -sS -X POST -H "authorization: Bearer $token" -H 'content-type: application/json' -d '{"sessionID":"memdctl","agent":"software-engineer"}' "$url/v1/capability/issue")"
+    capability="$(run_bun -e 'try { const j = JSON.parse(process.argv[1]); if (j.capability) console.log(j.capability); } catch {}' "$issued")"
+  fi
+  if [ -n "$capability" ]; then
+    if [ -n "$body" ]; then
+      curl -sS -X "$method" -H "authorization: Bearer $token" -H "x-memd-capability: $capability" -H "x-memd-agent: software-engineer" -H 'content-type: application/json' -d "$body" "$url$path"
+    else
+      curl -sS -X "$method" -H "authorization: Bearer $token" -H "x-memd-capability: $capability" -H "x-memd-agent: software-engineer" "$url$path"
+    fi
   else
-    curl -sS -X "$method" -H "authorization: Bearer $token" "$url$path"
+    if [ -n "$body" ]; then
+      curl -sS -X "$method" -H "authorization: Bearer $token" -H 'content-type: application/json' -d "$body" "$url$path"
+    else
+      curl -sS -X "$method" -H "authorization: Bearer $token" "$url$path"
+    fi
   fi
 }
 
@@ -118,7 +132,17 @@ cmd_logs() {
 }
 
 cmd_sleep() {
-  MEMD_HOME="$MEMD_HOME" run_bun "$REPO/memd/src/main.ts" --sleep
+  if is_running; then
+    local ids
+    ids="$(MEMD_HOME="$MEMD_HOME" run_bun -e 'const {Database}=require("bun:sqlite"); const db=new Database(process.argv[1]+"/memoria.db",{readonly:true}); for (const r of db.query("SELECT id FROM projects WHERE excluded=0").all()) console.log(r.id);' "$MEMD_HOME")"
+    while IFS= read -r pid; do
+      [ -n "$pid" ] || continue
+      api POST /v1/sleep/run "{\"projectID\":\"$pid\"}"
+      echo
+    done <<< "$ids"
+  else
+    MEMD_HOME="$MEMD_HOME" run_bun "$REPO/memd/src/main.ts" --sleep
+  fi
 }
 
 cmd_forget() {

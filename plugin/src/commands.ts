@@ -17,6 +17,13 @@ const HELP = [
   "/memoria guia            regenera o guia do projeto",
   "/memoria exportar        exporta a memória em markdown",
   "/memoria stats           métricas de memória e tokens",
+  "/memoria reindexar       gera aliases semânticos (DeepSeek) para notas",
+  "/memoria plano [ver <id>] lista planos ou mostra um plano",
+  "/memoria mapa [módulo]   mostra o mapa geral ou de um módulo",
+  "/memoria mapa atualizar  regenera o mapa do projeto agora",
+  "/memoria git             mostra commits do repositório git de memória",
+  "/memoria restaurar <sha> <note|plan> <id> restaura snapshot do ledger",
+  "/memoria sincronizar     importa edições manuais de planos/notas do repo git",
 ].join("\n");
 
 function clip(text: string, max = 12_000): string {
@@ -57,6 +64,19 @@ export async function registerCommands(ctx: Plugin.Context, deps: Deps): Promise
     if (!client) return "memd indisponível. Verifique ~/.memd/service.json ou rode `memdctl start`.";
     const project = await projectForSession(sessionID);
     if (!project) return "Não consegui identificar o projeto desta sessão.";
+    try {
+      const session = await deps.sessionInfo(sessionID);
+      if (session && !session.parentID && session.agent === "software-engineer") {
+        await client.ensureWriterCapability({
+          sessionID,
+          agent: session.agent,
+          projectID: project.id,
+          parentID: session.parentID,
+        });
+      }
+    } catch {
+      // comandos de leitura seguem sem capability
+    }
 
     switch (verb.toLowerCase()) {
       case "":
@@ -219,6 +239,135 @@ export async function registerCommands(ctx: Plugin.Context, deps: Deps): Promise
       case "revalidar": {
         const result = asRecord(await client.revalidate(project.id));
         return `Revalidação: ${String(result.checked ?? 0)} notas verificadas · ${String(result.stale ?? 0)} desatualizadas.`;
+      }
+      case "reindexar":
+      case "alias":
+      case "aliases": {
+        const result = asRecord(await client.backfillAliases(project.id));
+        return result.queued
+          ? "Reindexação semântica enfileirada (aliases gerados via DeepSeek)."
+          : "Nada a reindexar ou já existe um job de aliases pendente.";
+      }
+      case "metacognicao":
+      case "metacognition": {
+        const days = Number(tail) > 0 ? Number(tail) : 30;
+        const result = asRecord(await client.metacognition(project.id, days));
+        return typeof result.text === "string" ? result.text : "Relatório indisponível.";
+      }
+      case "snapshot": {
+        if (tail === "atualizar" || tail === "refresh") {
+          const result = asRecord(await client.refreshSnapshot(project.id));
+          const snap = asRecord(result.snapshot);
+          return `Snapshot atualizado: v${String(snap.version ?? "?")} (alterado: ${result.changed ? "sim" : "não"})`;
+        }
+        const result = asRecord(await client.snapshot(project.id));
+        return typeof result.markdown === "string" ? result.markdown : "Snapshot indisponível.";
+      }
+      case "plano":
+      case "plan": {
+        const sub = (rest[0] ?? "").toLowerCase();
+        if (sub === "ver" || sub === "get") {
+          const planID = rest[1];
+          if (!planID) return "Uso: /memoria plano ver <planID>";
+          const result = asRecord(await client.plan(project.id, planID));
+          const plan = asRecord(result.plan);
+          if (!plan.id) return "Plano não encontrado.";
+          const steps = asArray(plan.steps);
+          const lines = [
+            `Plano: ${String(plan.title)} [${String(plan.status)}] (${String(plan.id)})`,
+            `Objetivo: ${String(plan.goal ?? "")}`,
+            `Checkpoint: ${String(plan.checkpoint || "(vazio)")}`,
+          ];
+          if (steps.length) {
+            lines.push("Etapas:");
+            for (const entry of steps) {
+              const step = asRecord(entry);
+              lines.push(`- [${String(step.status)}] ${String(step.title)} (${String(step.id)})`);
+            }
+          }
+          return lines.join("\n");
+        }
+        const result = asRecord(await client.plans(project.id));
+        const plans = asArray(result.plans);
+        if (!plans.length) return "Nenhum plano cadastrado neste projeto.";
+        return [
+          "Planos:",
+          ...plans.map((entry) => {
+            const plan = asRecord(entry);
+            return `- [${String(plan.status)}] ${String(plan.title)} (${String(plan.id)})`;
+          }),
+        ].join("\n");
+      }
+      case "mapa":
+      case "map": {
+        const sub = tail.trim();
+        if (sub === "atualizar" || sub === "refresh") {
+          const result = asRecord(await client.refreshMap(project.id));
+          const map = asRecord(result.map);
+          return `Mapa atualizado: ${String(map.summary ?? "")}`;
+        }
+        if (sub) {
+          const result = asRecord(await client.map(project.id, sub));
+          const mod = asRecord(result.module);
+          if (!mod.id) return "Módulo não encontrado no mapa.";
+          return [
+            `Módulo: ${String(mod.modulePath)}`,
+            `Resumo: ${String(mod.summary ?? "")}`,
+            `Depende de: ${asArray(mod.imports).join(", ") || "—"}`,
+            `Usado por: ${asArray(mod.dependents).join(", ") || "—"}`,
+            `Arquivos: ${asArray(mod.files).map((file) => String(asRecord(file).path ?? "")).join(", ")}`,
+            `Símbolos: ${asArray(mod.symbols).slice(0, 30).map((symbol) => String(asRecord(symbol).name ?? "")).join(", ") || "—"}`,
+            `Testes: ${asArray(mod.tests).join(", ") || "—"}`,
+          ].join("\n");
+        }
+        const result = asRecord(await client.map(project.id));
+        const map = asRecord(result.map);
+        if (!map.id) return "Mapa ainda não gerado. Use /memoria mapa atualizar.";
+        const modules = asArray(result.modules);
+        return [
+          `Mapa: ${String(map.summary ?? "")}`,
+          `Commit: ${String(map.sourceCommitSha || "(sem git)")} · working tree: ${map.gitDirty ? "sujo" : "limpo"}`,
+          "Módulos:",
+          ...modules.map((entry) => {
+            const mod = asRecord(entry);
+            const imports = asArray(mod.imports).join(", ");
+            return `- ${String(mod.modulePath)}${imports ? ` → ${imports}` : ""}`;
+          }),
+        ].join("\n");
+      }
+      case "git":
+      case "ledger": {
+        const result = asRecord(await client.ledger(project.id));
+        const commits = asArray(result.commits);
+        if (!commits.length) return `Nenhum commit de memória ainda. Pendentes: ${String(result.pending ?? 0)}.`;
+        return [
+          `Repositório local: ${String(result.repo ?? "")} · eventos pendentes: ${String(result.pending ?? 0)}`,
+          "Commits:",
+          ...commits.slice(0, 10).map((entry) => {
+            const commit = asRecord(entry);
+            return `- ${String(commit.sha ?? "").slice(0, 10)} ${String(commit.summary ?? "")}`;
+          }),
+        ].join("\n");
+      }
+      case "sincronizar":
+      case "sync": {
+        const result = asRecord(await client.pullLedger(project.id));
+        return `Sincronização do git: ${String(result.updated ?? 0)} atualização(ões) (planos: ${String(result.plans ?? 0)}, notas: ${String(result.notes ?? 0)}).`;
+      }
+      case "restaurar":
+      case "restore": {
+        const commitSha = rest[0] ?? "";
+        const entityType = rest[1] ?? "";
+        const entityID = rest[2] ?? "";
+        if (!commitSha || !entityType || !entityID) {
+          return "Uso: /memoria restaurar <commitSha> <note|plan> <id>";
+        }
+        const result = asRecord(
+          await client.restoreLedger({ projectID: project.id, commitSha, entityType, entityID }),
+        );
+        return result.restored
+          ? `Restaurado ${entityType} ${entityID} a partir do commit ${commitSha.slice(0, 10)}.`
+          : `Falha ao restaurar: ${String(result.error ?? "motivo desconhecido")}`;
       }
       default:
         return `Comando desconhecido: ${verb}\n\n${HELP}`;
