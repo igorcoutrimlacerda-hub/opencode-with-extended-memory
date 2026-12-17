@@ -343,20 +343,24 @@
 
 ## 8. Roadmap priorizado v0.4.0 → v0.5
 
-### v0.4.0 — Segurança e isolamento
-- [ ] Vincular capabilities a projetos e sessões
-- [ ] Introduzir permissões granulares
-- [ ] Proteger caminhos do Git Ledger
-- [ ] Filtrar segredos antes da indexação
-- [ ] Impedir contaminação entre workspaces
+Status atualizado em 17/12/2026: v0.4.0 (commit `f69adff`) e v0.4.1 (commit `ff2cebc`) concluídas; suíte com 137 testes memd + 12 plugin e typecheck limpo.
 
-### v0.4.1 — Integridade cognitiva
-- [ ] Corrigir orçamento e fusão Multi-RAG
-- [ ] Garantir idempotência do feedback estratégico
-- [ ] Vincular recompensas a evidências independentes
-- [ ] Melhorar verificação semântica e esquecimento
+### v0.4.0 — Segurança e isolamento — concluída (`f69adff`)
+- [x] Vincular capabilities a projetos e sessões (SEC-01)
+- [x] Introduzir permissões granulares (SEC-02: POST_ROUTE_POLICY default-deny)
+- [x] Proteger caminhos do Git Ledger (SEC-05/SEC-08: assertInsideDir, backupDir, AGENTS.md)
+- [x] Filtrar segredos antes da indexação (SEC-04: sensitiveContentReason + .gitignore/.memdignore)
+- [x] Impedir contaminação entre workspaces (SEC-03: ensureSession/session_projeto_divergente; capability vinculada)
 
-### v0.4.2 — Validação experimental
+### v0.4.1 — Integridade cognitiva — concluída (`ff2cebc`)
+- [x] Corrigir orçamento e fusão Multi-RAG (RAG-01/RAG-02)
+- [x] Garantir idempotência do feedback estratégico (LEARN-01)
+- [x] Vincular recompensas a evidências independentes (measured/evidência persistida; evidência de ferramenta não confirma automaticamente)
+- [x] Melhorar verificação semântica e esquecimento (MEM-01/MEM-02)
+
+Extra incluído na v0.4.1: SEC-06 (prompt injection persistente — dado não confiável delimitado/rotulado, allowGlobalScope=false por default, ferramenta fica hipótese), transações/idempotência em planos/turnos/restore, ledger lock/SHA e jobs claim/poison, NN-01 e TEST-01.
+
+### v0.4.2 — Validação experimental (próxima)
 - [ ] Adicionar CI multiplataforma
 - [ ] Versionar relatórios, datasets e modelos
 - [ ] Executar ablações por subsistema
