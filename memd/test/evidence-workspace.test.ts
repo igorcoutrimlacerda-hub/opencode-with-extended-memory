@@ -34,12 +34,12 @@ function createClones(root: string): { dirA: string; dirB: string; remote: strin
   const origin = join(root, "origin.git");
   const seed = join(root, "seed");
   mkdirSync(origin, { recursive: true });
-  git(["init", "-q", "--bare", origin]);
+  git(["init", "-q", "--bare", "--initial-branch=main", origin]);
   mkdirSync(seed, { recursive: true });
   write(seed, "package.json", JSON.stringify({ name: "evidence-workspace", private: true, type: "module" }));
   write(seed, "src/feature.js", "export const value = 1;\n");
   write(seed, "tests/run.js", "console.log('ok');\n");
-  git(["init", "-q"], seed);
+  git(["init", "-q", "--initial-branch=main"], seed);
   git(["add", "."], seed);
   git(["-c", "user.name=T", "-c", "user.email=t@local", "commit", "-q", "-m", "init"], seed);
   git(["branch", "-M", "main"], seed);

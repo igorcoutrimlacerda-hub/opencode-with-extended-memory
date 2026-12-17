@@ -25,7 +25,11 @@ export function maybeScheduleSnapshotRefresh(
     "SELECT id FROM jobs WHERE kind = 'snapshot_refresh' AND project_id = ? AND state = 'rodando' LIMIT 1",
     [projectID],
   );
-  if (running) return false;
+  if (running) {
+    // COR-07: execução em andamento não descarta o pedido; agenda um rerun pendente coalescido.
+    store.enqueue({ kind: "snapshot_refresh", projectID, payload: { rerun: true }, runAfter });
+    return true;
+  }
   store.enqueue({ kind: "snapshot_refresh", projectID, payload: {}, runAfter });
   return true;
 }

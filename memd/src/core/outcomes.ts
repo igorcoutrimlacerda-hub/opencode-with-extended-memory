@@ -81,6 +81,7 @@ export interface OutcomeAttributionInput {
   stepID: string;
   outcome: "completed" | "failed" | "blocked";
   sessionID?: string | null;
+  attemptID?: string | null;
   strategyIDs?: string[];
   /** Chave de idempotência: evita creditar duas vezes o mesmo reenvio. */
   dedupeKey?: string;
@@ -132,10 +133,11 @@ export function attributeStepOutcome(store: Store, input: OutcomeAttributionInpu
     input.stepID,
     input.projectID,
   ]);
-  const attempt = store.get<{ started_at: number }>(
-    "SELECT started_at FROM plan_step_attempts WHERE step_id = ? ORDER BY started_at DESC LIMIT 1",
-    [input.stepID],
+  const attempt = store.get<{ id: string; started_at: number }>(
+    "SELECT id, started_at FROM plan_step_attempts WHERE project_id = ? AND plan_id = ? AND step_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1",
+    [input.projectID, input.planID, input.stepID],
   );
+  const attemptID = (input.attemptID ?? attempt?.id ?? "").trim();
   const minTs = Math.max(0, attempt?.started_at ?? step?.created_at ?? 0);
   const events = store.all<{ note_ids: string; checklist_ids: string }>(
     `SELECT note_ids, checklist_ids FROM retrieval_usage
@@ -199,8 +201,10 @@ export function attributeStepOutcome(store: Store, input: OutcomeAttributionInpu
       projectID: input.projectID,
       planID: input.planID,
       stepID: input.stepID,
+      attemptID: attemptID || null,
       outcome: input.outcome,
       evidence: `${input.outcome}:${outcomeID}`,
+      measured: true,
     });
   }
   return { outcomeID, noteIDs: noteList, checklistIDs: checklistList, strategyIDs: strategyList, retrievalEvents: events.length };

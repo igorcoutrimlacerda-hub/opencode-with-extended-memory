@@ -124,8 +124,9 @@ export function saveVerifiedNote(
 
   const type: NoteType =
     proposal.type && NOTE_TYPES.includes(proposal.type) ? proposal.type : inferTypeFromText(statement);
-  const scope: Scope =
-    proposal.scope === "global" ? (options.allowScopeGlobal === false ? "projeto" : "global") : "projeto";
+  // SEC-06: global requires explicit user/config authority; tool/file evidence can never be global.
+  const globalAllowed = options.allowScopeGlobal === true && location.evidenceType !== "ferramenta";
+  const scope: Scope = proposal.scope === "global" && globalAllowed ? "global" : "projeto";
   if (scope === "global" && sensitiveContentReason(`${statement}\n${proposal.evidence ?? ""}\n${proposal.conditions ?? ""}`)) {
     return { rejected: "conteudo_sensivel_global" };
   }
@@ -149,7 +150,11 @@ export function saveVerifiedNote(
     replacedNote = old;
   }
   let status: NoteStatus = options.forceStatus ?? classifyStatus(type, location.evidenceType);
-  if (!support.ok) status = "hipotese";
+  // SEC-06: tool/file-derived notes stay hypotheses until the user (or a test) confirms them.
+  if (location.evidenceType === "ferramenta" && (options.source ?? "extrator") !== "usuario") status = "hipotese";
+  const relationalIssue = support.missing.some((item) => item.startsWith("relacao:"));
+  // supportCheck não pode, sozinho, promover afirmação com relação invertida ou não verificada.
+  if (!support.ok || relationalIssue) status = "hipotese";
   const validation = support.support;
   const files = existingFiles(project.directory, proposal.files ?? []);
 
@@ -172,8 +177,14 @@ export function saveVerifiedNote(
   const ts = now();
   if (duplicate && conflicts.length === 0) {
     const independent = independentConfirmations(store, duplicate, slot.id, location.evidenceType);
-    const confirmed = duplicate.status === "confirmada" || (duplicate.status === "hipotese" && independent);
+    // SEC-06: a tool/assistant observation cannot confirm a hypothesis by itself; user/test evidence can.
+    const canConfirm =
+      location.evidenceType === "usuario" ||
+      location.evidenceType === "teste" ||
+      (options.source ?? "extrator") === "usuario";
+    const confirmed = !relationalIssue && (duplicate.status === "confirmada" || (duplicate.status === "hipotese" && independent && canConfirm));
     const nextStatus: NoteStatus = confirmed ? "confirmada" : "hipotese";
+    const confirmingEvidence = canConfirm && independent ? location.evidenceType : null;
     const mergedRoles = (() => {
       try {
         const parsed = JSON.parse(duplicate.agent_roles || "[]") as unknown;
@@ -187,8 +198,9 @@ export function saveVerifiedNote(
     })();
     store.run(
       `UPDATE notes SET times_seen = times_seen + 1, confirmations = confirmations + ?,
-                        status = ?, updated_at = ?, importance = ?, agent_roles = ? WHERE id = ?`,
-      [independent ? 1 : 0, nextStatus, ts, 0, JSON.stringify([...mergedRoles]), duplicate.id],
+                        status = ?, updated_at = ?, importance = ?, agent_roles = ?,
+                        evidence_type = COALESCE(?, evidence_type) WHERE id = ?`,
+      [independent ? 1 : 0, nextStatus, ts, 0, JSON.stringify([...mergedRoles]), confirmingEvidence, duplicate.id],
     );
     addSource(store, duplicate.id, slot.id, "confirmacao", location.evidenceType);
     for (const file of files) {
@@ -378,17 +390,21 @@ export function forgetNotes(
     const note = store.get<NoteRow>("SELECT * FROM notes WHERE id = ? AND (project_id = ? OR scope = 'global')", [id, projectID]);
     if (!note) continue;
     notes.push(note);
-    affectedProjects.add(note.project_id);
+    // Tombstones e remoção devem cobrir apenas os projetos afetados por esta nota:
+    // uma nota global afeta todos; uma nota local afeta apenas o próprio projeto.
+    const noteProjects = new Set<string>([note.project_id]);
     if (note.scope === "global") {
-      for (const row of store.all<{ id: string }>("SELECT id FROM projects")) affectedProjects.add(row.id);
+      for (const row of store.all<{ id: string }>("SELECT id FROM projects")) noteProjects.add(row.id);
     }
+    noteProjects.add(projectID);
+    for (const project of noteProjects) affectedProjects.add(project);
     const sources = sourcesOf(store, id);
     store.run("DELETE FROM note_sources WHERE note_id = ?", [id]);
     store.run("DELETE FROM note_files WHERE note_id = ?", [id]);
     store.run("DELETE FROM note_aliases WHERE note_id = ?", [id]);
     store.run("DELETE FROM notes WHERE id = ?", [id]);
     const hash = sha1(normalizeWs(note.statement).toLowerCase());
-    for (const project of affectedProjects) {
+    for (const project of noteProjects) {
       store.run("INSERT OR IGNORE INTO forgotten_notes(project_id, statement_hash, statement, created_at) VALUES(?, ?, ?, ?)", [
         project,
         hash,
@@ -425,38 +441,215 @@ export function forgetNotes(
   return { preview: false, notes, deleted: notes.length, slotsDeleted };
 }
 
-export function purgeNotes(store: Store, projectID: string, noteIDs: string[]): { purged: number; notes: NoteRow[] } {
-  const notes = noteIDs
-    .map((id) => store.get<NoteRow>("SELECT * FROM notes WHERE id = ? AND project_id = ?", [id, projectID]))
-    .filter((note): note is NoteRow => Boolean(note));
-  if (notes.length === 0) return { purged: 0, notes: [] };
-  const ids = new Set(notes.map((note) => note.id));
-  for (const row of store.all<{ id: string; note_ids: string }>("SELECT id, note_ids FROM plan_steps WHERE project_id = ?", [projectID])) {
-    const current = (() => {
-      try {
-        const parsed = JSON.parse(row.note_ids) as unknown;
-        return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === "string") : [];
-      } catch {
-        return [];
-      }
-    })();
-    if (!current.some((id) => ids.has(id))) continue;
-    store.run("UPDATE plan_steps SET note_ids = ?, updated_at = ? WHERE id = ?", [
-      JSON.stringify(current.filter((id) => !ids.has(id))),
-      now(),
-      row.id,
-    ]);
+function stripNoteIDs(raw: string, ids: Set<string>): string | null {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return null;
+    const filtered = parsed.filter((item) => !(typeof item === "string" && ids.has(item)));
+    if (filtered.length === parsed.length) return null;
+    return JSON.stringify(filtered);
+  } catch {
+    return null;
   }
-  forgetNotes(store, projectID, notes.map((note) => note.id));
+}
+
+const PURGE_MARKER = "[removido]";
+
+function replaceStatementsDeep(value: unknown, statements: string[]): { value: unknown; changed: boolean } {
+  if (typeof value === "string") {
+    let next = value;
+    let changed = false;
+    for (const statement of statements) {
+      if (!statement || !next.includes(statement)) continue;
+      next = next.split(statement).join(PURGE_MARKER);
+      changed = true;
+    }
+    return { value: changed ? next : value, changed };
+  }
+  if (Array.isArray(value)) {
+    let changed = false;
+    const mapped = value.map((item) => {
+      const result = replaceStatementsDeep(item, statements);
+      changed = changed || result.changed;
+      return result.value;
+    });
+    return { value: changed ? mapped : value, changed };
+  }
+  if (value && typeof value === "object") {
+    let changed = false;
+    const out: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      const result = replaceStatementsDeep(item, statements);
+      changed = changed || result.changed;
+      out[key] = result.value;
+    }
+    return { value: changed ? out : value, changed };
+  }
+  return { value, changed: false };
+}
+
+function redactPayloadStatement(raw: string, statements: string[]): string | null {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    const result = replaceStatementsDeep(parsed, statements);
+    return result.changed ? JSON.stringify(result.value) : null;
+  } catch {
+    let next = raw;
+    let changed = false;
+    for (const statement of statements) {
+      if (!statement || !next.includes(statement)) continue;
+      next = next.split(statement).join(PURGE_MARKER);
+      changed = true;
+    }
+    return changed ? next : null;
+  }
+}
+
+export interface PurgeResult {
+  purged: number;
+  notes: NoteRow[];
+  forgottenRemoved: number;
+  ledgerEventsRedacted: number;
+  referencesRemoved: number;
+  slotsDeleted: number;
+}
+
+export function purgeNotes(
+  store: Store,
+  projectID: string,
+  noteIDs: string[],
+  options: { removeTurns?: boolean } = {},
+): PurgeResult {
+  const byID = new Map<string, NoteRow>();
+  for (const id of noteIDs) {
+    if (byID.has(id)) continue;
+    const note = store.get<NoteRow>(
+      "SELECT * FROM notes WHERE id = ? AND (project_id = ? OR scope = 'global')",
+      [id, projectID],
+    );
+    if (note) byID.set(id, note);
+  }
+  const notes = [...byID.values()];
+  if (notes.length === 0) {
+    return { purged: 0, notes: [], forgottenRemoved: 0, ledgerEventsRedacted: 0, referencesRemoved: 0, slotsDeleted: 0 };
+  }
+  const ids = new Set(notes.map((note) => note.id));
+  const affectedProjects = new Set<string>([projectID]);
   for (const note of notes) {
-    store.run("DELETE FROM forgotten_notes WHERE project_id = ? AND statement_hash = ?", [
-      projectID,
-      sha1(normalizeWs(note.statement).toLowerCase()),
-    ]);
-    store.run("DELETE FROM discard_log WHERE project_id = ? AND payload LIKE ?", [projectID, `%${note.id}%`]);
+    affectedProjects.add(note.project_id);
+    if (note.scope === "global") {
+      for (const row of store.all<{ id: string }>("SELECT id FROM projects")) affectedProjects.add(row.id);
+    }
+  }
+
+  // Remove referências de note_ids em colunas JSON/índices derivados por projeto.
+  let referencesRemoved = 0;
+  const jsonColumns: Array<{ table: string; column: string; hasUpdatedAt: boolean }> = [
+    { table: "plan_steps", column: "note_ids", hasUpdatedAt: true },
+    { table: "retrieval_usage", column: "note_ids", hasUpdatedAt: true },
+    { table: "memory_outcomes", column: "note_ids", hasUpdatedAt: false },
+    { table: "trigger_events", column: "note_ids", hasUpdatedAt: false },
+    { table: "agent_strategies", column: "source_note_ids", hasUpdatedAt: true },
+    { table: "slots", column: "reflex_json", hasUpdatedAt: true },
+  ];
+  for (const project of affectedProjects) {
+    for (const target of jsonColumns) {
+      const rows = store.all<{ id: string; value: string }>(
+        `SELECT id, ${target.column} AS value FROM ${target.table} WHERE project_id = ?`,
+        [project],
+      );
+      for (const row of rows) {
+        const next = stripNoteIDs(row.value, ids);
+        if (next === null) continue;
+        if (target.hasUpdatedAt) {
+          store.run(`UPDATE ${target.table} SET ${target.column} = ?, updated_at = ? WHERE id = ?`, [next, now(), row.id]);
+        } else {
+          store.run(`UPDATE ${target.table} SET ${target.column} = ? WHERE id = ?`, [next, row.id]);
+        }
+        referencesRemoved++;
+      }
+    }
+    for (const noteID of ids) {
+      const nodes = store.all<{ id: string }>(
+        "SELECT id FROM graph_nodes WHERE project_id = ? AND node_type = 'note' AND entity_id = ?",
+        [project, noteID],
+      );
+      for (const node of nodes) {
+        store.run("DELETE FROM graph_edges WHERE project_id = ? AND (from_node_id = ? OR to_node_id = ?)", [
+          project,
+          node.id,
+          node.id,
+        ]);
+        store.run("DELETE FROM graph_nodes WHERE id = ?", [node.id]);
+        referencesRemoved++;
+      }
+      store.run("DELETE FROM memory_utility WHERE project_id = ? AND entity_type = 'note' AND entity_id = ?", [
+        project,
+        noteID,
+      ]);
+      store.run("DELETE FROM rag_feedback WHERE project_id = ? AND entity_type = 'note' AND entity_id = ?", [
+        project,
+        noteID,
+      ]);
+      store.run("DELETE FROM discard_log WHERE project_id = ? AND payload LIKE ?", [project, `%${noteID}%`]);
+    }
+  }
+  for (const noteID of ids) {
+    store.run("DELETE FROM agent_specializations WHERE note_id = ?", [noteID]);
+    store.run("DELETE FROM revalidate_cache WHERE note_id = ?", [noteID]);
+  }
+
+  const forgotten = forgetNotes(store, projectID, notes.map((note) => note.id), {
+    removeTurns: Boolean(options.removeTurns),
+  });
+
+  // Purge remove o marcador em todos os projetos afetados (inclusive para nota global).
+  let forgottenRemoved = 0;
+  for (const note of notes) {
+    const hash = sha1(normalizeWs(note.statement).toLowerCase());
+    for (const project of affectedProjects) {
+      const count =
+        store.get<{ n: number }>("SELECT COUNT(*) AS n FROM forgotten_notes WHERE project_id = ? AND statement_hash = ?", [
+          project,
+          hash,
+        ])?.n ?? 0;
+      if (count === 0) continue;
+      store.run("DELETE FROM forgotten_notes WHERE project_id = ? AND statement_hash = ?", [project, hash]);
+      forgottenRemoved += count;
+    }
+  }
+
+  // Anonimiza o enunciado em eventos de auditoria sem apagar o histórico inteiro.
+  const statements = notes.map((note) => note.statement).filter(Boolean).sort((a, b) => b.length - a.length);
+  let ledgerEventsRedacted = 0;
+  for (const project of affectedProjects) {
+    for (const row of store.all<{ id: string; payload: string }>("SELECT id, payload FROM ledger_events WHERE project_id = ?", [
+      project,
+    ])) {
+      const next = redactPayloadStatement(row.payload, statements);
+      if (next === null) continue;
+      store.run("UPDATE ledger_events SET payload = ? WHERE id = ?", [next, row.id]);
+      ledgerEventsRedacted++;
+    }
+    for (const row of store.all<{ id: string; payload: string | null }>(
+      "SELECT id, payload FROM discard_log WHERE project_id = ? AND payload IS NOT NULL",
+      [project],
+    )) {
+      if (!row.payload) continue;
+      const next = redactPayloadStatement(row.payload, statements);
+      if (next === null) continue;
+      store.run("UPDATE discard_log SET payload = ? WHERE id = ?", [next, row.id]);
+    }
   }
   maybeScheduleSnapshotRefresh(store, projectID);
-  return { purged: notes.length, notes };
+  return {
+    purged: notes.length,
+    notes,
+    forgottenRemoved,
+    ledgerEventsRedacted,
+    referencesRemoved,
+    slotsDeleted: forgotten.slotsDeleted,
+  };
 }
 
 export function archiveNotes(store: Store, projectID: string, noteIDs: string[]): { archived: number; notes: NoteRow[] } {

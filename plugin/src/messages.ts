@@ -123,8 +123,9 @@ export function captureTurn(messages: ReadonlyArray<StoredMessageLike>): TurnCap
         status:
           status === "completed" ? "completed" : status === "error" ? "error" : status === "streaming" ? "streaming" : "running",
         content: toolContentText(state?.content).slice(0, 2000) || undefined,
-        error: typeof state?.error?.message === "string" ? state.error.message : undefined,
-        metadata: undefined,
+        error: typeof state?.error?.message === "string" ? state.error.message.slice(0, 2000) : undefined,
+        // SEC-06: tool output is registered as untrusted data, never as an instruction.
+        metadata: { trust: "nao_confiavel", instruction: false },
       };
       tools.push(payload);
     }

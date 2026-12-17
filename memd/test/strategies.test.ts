@@ -10,7 +10,6 @@ import { acquirePlanLease, recordToolEvidence, startPlanStep } from "../src/core
 import { startTurn } from "../src/core/turn.ts";
 import { inject } from "../src/core/inject.ts";
 import {
-  applyStrategyOutcome,
   createStrategy,
   listStrategies,
   listStrategyTracking,
@@ -56,24 +55,38 @@ describe("estratégias de engenharia validadas por experiência", () => {
       const strategy = created.ok ? created.strategy : undefined;
       expect(strategy?.status).toBe("candidata");
 
-      const c1 = applyStrategyOutcome(store, {
-        strategyID: strategy!.id,
-        projectID: projectA.id,
-        outcome: "completed",
-      });
-      expect(c1.ok && c1.strategy.status).toBe("candidata");
-      const c2 = applyStrategyOutcome(store, {
-        strategyID: strategy!.id,
-        projectID: projectB.id,
-        outcome: "completed",
-      });
-      expect(c2.ok).toBe(true);
-      if (c2.ok) {
-        expect(c2.strategy.status).toBe("validada");
-        expect(c2.strategy.helpful).toBe(2);
-        expect(c2.strategy.distinctProjects).toBe(2);
-        expect(c2.strategy.confidence).toBeGreaterThan(0);
-      }
+      const applyViaPlanResult = (projectID: string, tag: string) => {
+        const measuredPlan = createPlan(store, {
+          projectID,
+          sessionID: `ses_${tag}`,
+          title: `Plano ${tag}`,
+          goal: "Registrar resultado real medido",
+          steps: [{ title: "Etapa", doneWhen: [{ id: "ok", kind: "manual", description: "ok" }] }],
+        });
+        const measuredStep = measuredPlan.steps[0]!;
+        acquirePlanLease(store, projectID, measuredPlan.id, `ses_${tag}`);
+        startPlanStep(store, projectID, measuredPlan.id, `ses_${tag}`);
+        recordPlanResult(store, projectID, measuredPlan.id, measuredStep.id, {
+          sessionID: `ses_${tag}`,
+          status: "completed",
+          summary: "resultado medido",
+          manualConfirmations: ["ok"],
+          appliedStrategyIDs: [strategy!.id],
+          idempotencyKey: `res_${tag}`,
+        });
+        return store.get<{ status: string; helpful: number; distinct_projects: number; confidence: number }>(
+          "SELECT status, helpful, distinct_projects, confidence FROM agent_strategies WHERE id = ?",
+          [strategy!.id],
+        )!;
+      };
+      const afterFirst = applyViaPlanResult(projectA.id, "strat_a");
+      expect(afterFirst.status).toBe("candidata");
+      expect(afterFirst.helpful).toBe(1);
+      const afterSecond = applyViaPlanResult(projectB.id, "strat_b");
+      expect(afterSecond.status).toBe("validada");
+      expect(afterSecond.helpful).toBe(2);
+      expect(afterSecond.distinct_projects).toBe(2);
+      expect(afterSecond.confidence).toBeGreaterThan(0);
 
       // Cross-project visibility only for matching role; recommendation uses tags/query.
       expect(listStrategies(store, projectC.id, { role: "builder" }).some((s) => s.id === strategy!.id)).toBe(true);
@@ -192,7 +205,14 @@ describe("estratégias de engenharia validadas por experiência", () => {
       expect(outcomesWithStrategy.some((row) => row.strategy_ids.includes(strategy!.id))).toBe(true);
 
       // One more failure makes the strategy weak in metacognition (harmful >= 2 && harmful >= helpful).
-      applyStrategyOutcome(store, { strategyID: strategy!.id, projectID: projectC.id, outcome: "failed" });
+      startPlanStep(store, projectC.id, plan.id, "ses_strat");
+      recordPlanResult(store, projectC.id, plan.id, step.id, {
+        sessionID: "ses_strat",
+        status: "failed",
+        summary: "segunda falha aplicando estratégia",
+        appliedStrategyIDs: [strategy!.id],
+        idempotencyKey: "res_strat_fail2",
+      });
       const report = buildMetacognitionReport(store, projectC.id, { days: 30, now: now() + 1000, config });
       const learning = report.signals.learning as {
         strategies: { total: number; validated: number; weakCandidates: string[] };

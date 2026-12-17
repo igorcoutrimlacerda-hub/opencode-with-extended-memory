@@ -19,7 +19,7 @@ import { getBoard, putBoard, clearBoard } from "./core/whiteboard.ts";
 import { revalidateProject } from "./core/revalidate.ts";
 import { addPlanStep, createPlan, getPlan, listPlans, nextPlanStep, recordPlanResult, setPlanCheckpoint, updatePlan, updatePlanStep } from "./core/plans.ts";
 import { generateGuide, sleepProject } from "./guide.ts";
-import { flushProjectLedger, resetProjectLedger, restoreFromLedger, syncFromGit } from "./ledger.ts";
+import { flushProjectLedger, restoreFromLedger, syncFromGit } from "./ledger.ts";
 import { recordLedgerEvent } from "./ledger-events.ts";
 import { getModuleMap, getProjectMap, listModuleMaps, refreshProjectMap } from "./maps.ts";
 import { retrieveMultiRag } from "./rag/orchestrator.ts";
@@ -57,7 +57,7 @@ import {
 } from "./core/attention.ts";
 import { listMemoryOutcomes, listMemoryUtility } from "./core/outcomes.ts";
 import {
-  applyStrategyOutcome,
+  declareStrategyApplication,
   createStrategy,
   listStrategies,
   listStrategyTracking,
@@ -143,6 +143,24 @@ function safeEqualText(a: string, b: string): boolean {
   const right = Buffer.from(b, "utf8");
   if (left.length !== right.length) return false;
   return timingSafeEqual(left, right);
+}
+
+/**
+ * COR-10: parser único para ?limit= (e equivalentes numéricos de paginação).
+ * - ausente/vazio/NaN/Infinity → default (def)
+ * - <= 0 (negativo ou zero) → piso 1 (evita SQLite LIMIT -1 = ilimitado)
+ * - acima do teto → teto (max, limitado a 200)
+ * - fracionário → truncado para inteiro
+ */
+export function parseLimit(raw: string | null | undefined, def = 100, max = 200): number {
+  const ceiling = Math.min(200, Math.max(1, Math.trunc(max) || 1));
+  const fallback = Math.min(ceiling, Math.max(1, Math.trunc(def) || 1));
+  if (raw === null || raw === undefined || raw.trim() === "") return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return fallback;
+  const value = Math.trunc(parsed);
+  if (value < 1) return 1;
+  return Math.min(ceiling, value);
 }
 
 function authOK(req: IncomingMessage, token: string): boolean {
@@ -739,7 +757,7 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
           type: typeof body.type === "string" ? (body.type as never) : undefined,
           includeHypotheses: body.includeHypotheses !== false,
           includeGlobal: body.includeGlobal !== false,
-          limit: typeof body.limit === "number" ? body.limit : 20,
+          limit: typeof body.limit === "number" ? parseLimit(String(body.limit), 20) : 20,
           hybrid: body.hybrid === true || (ctx.config.embeddings.mode !== "off" && body.hybrid !== false),
         });
         send(res, 200, {
@@ -767,7 +785,7 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
       if (method === "GET" && path === "/v1/notes") {
         const projectID = url.searchParams.get("projectID") ?? "";
         const query = url.searchParams.get("query") ?? "";
-        const limit = Math.min(200, Number(url.searchParams.get("limit") ?? 100) || 100);
+        const limit = parseLimit(url.searchParams.get("limit"), 100);
         const rows = query
           ? searchNotes(ctx.store, { projectID, query, includeHypotheses: true, includeGlobal: true, limit }).map((hit) => hit.note)
           : ctx.store.all<NoteRow>(
@@ -785,7 +803,7 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
 
       if (method === "GET" && path === "/v1/slots") {
         const projectID = url.searchParams.get("projectID") ?? "";
-        const limit = Math.min(200, Number(url.searchParams.get("limit") ?? 30) || 30);
+        const limit = parseLimit(url.searchParams.get("limit"), 30);
         const rows = ctx.store.all<SlotRow>(
           "SELECT * FROM slots WHERE project_id = ? ORDER BY ts DESC LIMIT ?",
           [projectID, limit],
@@ -847,17 +865,12 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
           throw error;
         }
         if (!getProject(ctx.store, projectID)) return send(res, 404, { error: "projeto_inexistente" });
-        const purged = purgeNotes(ctx.store, projectID, ids);
-        let ledger;
-        try {
-          ledger = resetProjectLedger(ctx.store, ctx.config, projectID);
-        } catch (error) {
-          if (sendPathValidationError(res, error)) return;
-          throw error;
-        }
+        // purgeNotes anonimiza ledger_events preservando auditoria; resetProjectLedger
+        // continua sendo ação administrativa separada (não é chamada implicitamente aqui).
+        const purged = purgeNotes(ctx.store, projectID, ids, { removeTurns: Boolean(body.removeTurns) });
         refreshSnapshotNow(projectID);
         ctx.worker?.poke();
-        send(res, 200, { ...purged, ledger });
+        send(res, 200, purged);
         return;
       }
 
@@ -1197,7 +1210,7 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
         if (!projectID) return bad(res, "projectID_obrigatorio");
         const role = url.searchParams.get("role") ?? undefined;
         const query = url.searchParams.get("query") ?? undefined;
-        const limit = Math.min(100, Math.max(1, Number(url.searchParams.get("limit") ?? 50) || 50));
+        const limit = parseLimit(url.searchParams.get("limit"), 50);
         send(res, 200, {
           strategies: listStrategies(ctx.store, projectID, {
             role,
@@ -1236,7 +1249,7 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
           tracking: listStrategyTracking(ctx.store, projectID, {
             stepID: url.searchParams.get("stepID") ?? undefined,
             strategyID: url.searchParams.get("strategyID") ?? undefined,
-            limit: Math.min(200, Math.max(1, Number(url.searchParams.get("limit") ?? 100) || 100)),
+            limit: parseLimit(url.searchParams.get("limit"), 100),
           }),
         });
         return;
@@ -1268,12 +1281,13 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
         if (!strategyID || !projectID || !["completed", "failed", "blocked"].includes(outcome)) {
           return bad(res, "strategyID_projectID_outcome_obrigatorios");
         }
-        const result = applyStrategyOutcome(ctx.store, {
+        assertSessionProject(ctx.store, typeof body.sessionID === "string" ? body.sessionID : "", projectID);
+        const result = declareStrategyApplication(ctx.store, {
           strategyID,
           projectID,
           planID: typeof body.planID === "string" ? body.planID : undefined,
           stepID: typeof body.stepID === "string" ? body.stepID : undefined,
-          attemptID: typeof body.attemptID === "string" ? body.attemptID : undefined,
+          sessionID: typeof body.sessionID === "string" ? body.sessionID : undefined,
           outcome: outcome as "completed" | "failed" | "blocked",
           evidence: typeof body.evidence === "string" ? body.evidence : undefined,
         });
@@ -1344,7 +1358,7 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
           snapshots: listTaskSnapshots(ctx.store, projectID, {
             status: url.searchParams.get("status") ?? undefined,
             workID: url.searchParams.get("workID") ?? undefined,
-            limit: Math.min(100, Math.max(1, Number(url.searchParams.get("limit") ?? 50) || 50)),
+            limit: parseLimit(url.searchParams.get("limit"), 50),
           }),
         });
         return;
@@ -1369,7 +1383,7 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
             kind: url.searchParams.get("kind") ?? undefined,
             sessionID,
             agent: url.searchParams.get("agent") ?? undefined,
-            limit: Math.min(200, Math.max(1, Number(url.searchParams.get("limit") ?? 50) || 50)),
+            limit: parseLimit(url.searchParams.get("limit"), 50),
           }),
         });
         return;
@@ -1379,7 +1393,7 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
         const projectID = url.searchParams.get("projectID") ?? "";
         if (!projectID) return bad(res, "projectID_obrigatorio");
         send(res, 200, {
-          decisions: listAttentionDecisions(ctx.store, projectID, Math.min(200, Math.max(1, Number(url.searchParams.get("limit") ?? 100) || 100))),
+          decisions: listAttentionDecisions(ctx.store, projectID, parseLimit(url.searchParams.get("limit"), 100)),
         });
         return;
       }
@@ -1501,7 +1515,7 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
           projectID,
           role: url.searchParams.get("role") ?? undefined,
           eligibleOnly: url.searchParams.get("eligibleOnly") === "true",
-          limit: Math.min(100, Number(url.searchParams.get("limit") ?? 30) || 30),
+          limit: parseLimit(url.searchParams.get("limit"), 30),
         });
         if ("error" in result) return bad(res, result.error);
         send(res, 200, result);
@@ -1886,7 +1900,7 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
       if (method === "GET" && path === "/v1/memory/utility") {
         const projectID = url.searchParams.get("projectID") ?? "";
         if (!projectID) return bad(res, "projectID_obrigatorio");
-        const limit = Math.min(200, Math.max(1, Number(url.searchParams.get("limit") ?? 50) || 50));
+        const limit = parseLimit(url.searchParams.get("limit"), 50);
         send(res, 200, {
           projectID,
           utility: listMemoryUtility(ctx.store, projectID, limit),

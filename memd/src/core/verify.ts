@@ -1,7 +1,7 @@
 import { existsSync, statSync } from "node:fs";
 import { isAbsolute, join, normalize, relative } from "node:path";
 import type { SlotRow } from "../db.ts";
-import { contentTerms, normalizeWs } from "../util.ts";
+import { contentTerms, normalizeWs, wordTokens } from "../util.ts";
 import type { EvidenceType, NoteStatus, NoteType, ToolAction } from "./types.ts";
 
 export const TEST_COMMAND =
@@ -97,7 +97,8 @@ export function classifyStatus(type: NoteType, evidenceType: EvidenceType): Note
   if (type === "preferencia" || type === "restricao" || type === "comando") {
     return evidenceType === "usuario" ? "confirmada" : "hipotese";
   }
-  if (evidenceType === "usuario" || evidenceType === "teste" || evidenceType === "ferramenta") return "confirmada";
+  // SEC-06: tool/file output is untrusted data; only user statements and tests confirm facts/decisions.
+  if (evidenceType === "usuario" || evidenceType === "teste") return "confirmada";
   return "hipotese";
 }
 
@@ -126,10 +127,182 @@ function termSupported(term: string, tokens: string[]): boolean {
   return false;
 }
 
+const RELATIONAL_VERBS = new Set([
+  "substitui",
+  "substituir",
+  "substituiu",
+  "substituem",
+  "substituindo",
+  "replace",
+  "replaces",
+  "replaced",
+  "replacing",
+  "usa",
+  "usar",
+  "usam",
+  "usando",
+  "use",
+  "uses",
+  "using",
+  "utiliza",
+  "utilizar",
+  "utilizam",
+  "utilizando",
+  "depende",
+  "depender",
+  "dependem",
+  "dependendo",
+  "depends",
+  "depend",
+  "requer",
+  "requerer",
+  "requerem",
+  "exige",
+  "exigir",
+  "exigem",
+  "contem",
+  "conter",
+  "contendo",
+  "contains",
+  "contain",
+  "inclui",
+  "incluir",
+  "incluem",
+  "incluindo",
+  "includes",
+  "include",
+  "suporta",
+  "suportar",
+  "suportam",
+  "suportando",
+  "supports",
+  "support",
+]);
+
+const RELATION_STOP = new Set([
+  "que",
+  "com",
+  "sem",
+  "por",
+  "para",
+  "pelo",
+  "pela",
+  "pelos",
+  "pelas",
+  "dos",
+  "das",
+  "nos",
+  "nas",
+  "uma",
+  "uns",
+  "umas",
+  "nao",
+  "sim",
+  "mas",
+  "ou",
+  "entao",
+  "tambem",
+  "sobre",
+  "entre",
+  "depois",
+  "antes",
+  "agora",
+  "sempre",
+  "nunca",
+  "deve",
+  "devem",
+  "pode",
+  "podem",
+  "ser",
+  "estar",
+  "esta",
+  "estao",
+  "foi",
+  "sao",
+  "mais",
+  "menos",
+  "muito",
+  "pouco",
+  "todo",
+  "toda",
+  "todos",
+  "todas",
+  "novo",
+  "nova",
+  "novos",
+  "novas",
+  "seu",
+  "sua",
+  "seus",
+  "suas",
+  "meu",
+  "minha",
+  "este",
+  "estes",
+  "estas",
+  "isso",
+  "isto",
+  "aquilo",
+  "aqui",
+  "onde",
+  "quando",
+  "como",
+  "qual",
+  "quais",
+  "tem",
+  "ter",
+  "tinha",
+  "faz",
+  "fazer",
+  "feito",
+]);
+
+interface RelationClaim {
+  left: string;
+  right: string;
+  verb: string;
+}
+
+/** Extrai apenas relações explícitas "termo A <verbo relacional> termo B" em ordem direta. */
+function extractRelations(text: string): RelationClaim[] {
+  const out: RelationClaim[] = [];
+  for (const sentence of text.split(/[.!?;\n]+/)) {
+    const tokens = wordTokens(sentence);
+    for (let index = 0; index < tokens.length; index++) {
+      const verb = tokens[index]!;
+      if (!RELATIONAL_VERBS.has(verb)) continue;
+      let left = "";
+      for (let cursor = index - 1; cursor >= 0; cursor--) {
+        const candidate = tokens[cursor]!;
+        if (RELATIONAL_VERBS.has(candidate) || RELATION_STOP.has(candidate)) continue;
+        left = candidate;
+        break;
+      }
+      let right = "";
+      for (let cursor = index + 1; cursor < tokens.length; cursor++) {
+        const candidate = tokens[cursor]!;
+        if (RELATIONAL_VERBS.has(candidate) || RELATION_STOP.has(candidate)) continue;
+        right = candidate;
+        break;
+      }
+      if (left && right && left !== right) out.push({ left, right, verb });
+    }
+  }
+  return out;
+}
+
+function sameRelationTerm(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (a.length >= 4 && b.length >= 4 && (a.startsWith(b) || b.startsWith(a))) return true;
+  return false;
+}
+
 /**
  * Validation dimension separate from provenance: checks whether the statement introduces
  * concepts/negation not supported by the recorded turn. One missing synonym is tolerated
  * as "parcial"; two or more missing concepts (or new negation) are unsupported.
+ * Relational claims are conservative: reversed order around the same relational verb is a
+ * hard conflict, and an unverifiable relation keeps the note from being "suportada".
  */
 export function supportCheck(statement: string, slot: SlotRow): { ok: boolean; support: "suportada" | "parcial"; missing: string[] } {
   const full = fullSlotText(slot);
@@ -154,6 +327,27 @@ export function supportCheck(statement: string, slot: SlotRow): { ok: boolean; s
   const relevantText = bestSentence && bestSentence.overlap > 0 ? bestSentence.sentence : full;
   const polarityConflict = negRe.test(statement) !== negRe.test(relevantText);
   if (polarityConflict) hardConflicts.push("polaridade:negacao");
+  const statementRelations = extractRelations(statement);
+  const slotRelations = extractRelations(full);
+  if (statementRelations.length > 0) {
+    for (const claim of statementRelations) {
+      const sameOrder = slotRelations.some(
+        (candidate) =>
+          sameRelationTerm(claim.left, candidate.left) && sameRelationTerm(claim.right, candidate.right),
+      );
+      if (sameOrder) continue;
+      const inverted = slotRelations.some(
+        (candidate) =>
+          sameRelationTerm(claim.left, candidate.right) && sameRelationTerm(claim.right, candidate.left),
+      );
+      if (inverted) {
+        if (!hardConflicts.includes("relacao:invertida")) hardConflicts.push("relacao:invertida");
+      } else if (!missing.includes("relacao:nao_verificada")) {
+        // Estrutura relacional não confere com uma ordem direta no turno: não promover como suportada.
+        missing.push("relacao:nao_verificada");
+      }
+    }
+  }
   const allMissing = [...missing, ...hardConflicts];
   const ok = missing.length <= 1 && hardConflicts.length === 0;
   return { ok, support: allMissing.length === 0 ? "suportada" : "parcial", missing: allMissing };

@@ -257,71 +257,83 @@ export function endTurn(store: Store, config: Config, input: EndTurnInput): { sl
     failed: Boolean(input.failed),
   });
 
-  if (existing) {
-    store.run(
-      `UPDATE slots SET project_id = ?, session_id = ?, message_id = COALESCE(?, message_id), ts = ?, branch = ?,
-                        commit_sha = ?, user_text = ?, assistant_text = ?, actions_text = ?, tools_json = ?,
-                        files_json = ?, commands_json = ?, errors_json = ? WHERE id = ?`,
-      [
-        project.id,
-        input.sessionID,
-        input.messageID ?? null,
-        ts,
-        input.branch ?? existing.branch,
-        input.commit ?? existing.commit_sha,
-        userText || existing.user_text,
-        assistantText,
-        actions.join("\n"),
-        JSON.stringify(tools),
-        JSON.stringify(files),
-        JSON.stringify(commands),
-        JSON.stringify(errors),
-        id,
-      ],
-    );
-  } else {
-    store.run(
-      `INSERT INTO slots(id, project_id, session_id, message_id, turn_index, ts, branch, commit_sha, user_text,
-                         assistant_text, actions_text, tools_json, files_json, commands_json, errors_json, created_at)
-       VALUES(?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        id,
-        project.id,
-        input.sessionID,
-        input.messageID ?? null,
-        ts,
-        input.branch ?? "",
-        input.commit ?? "",
-        userText,
-        assistantText,
-        actions.join("\n"),
-        JSON.stringify(tools),
-        JSON.stringify(files),
-        JSON.stringify(commands),
-        JSON.stringify(errors),
-        ts,
-      ],
-    );
-  }
-  const slot = store.get<SlotRow>("SELECT * FROM slots WHERE id = ?", [id])!;
-
   // Idempotência total de replay: mesmo payload lógico final => sem efeitos colaterais.
-  if (slot.end_hash && slot.end_hash === endHash) {
+  // Comparado ANTES de qualquer UPDATE/INSERT para não tocar ts/branch/commit_sha nem reindexar.
+  if (existing?.end_hash && existing.end_hash === endHash) {
     return { slotID: id, queued: false, reused: true, idempotent: true };
   }
-
-  store.indexSlot(slot);
-
-  let used: string[] = [];
-  try {
-    used = JSON.parse((existing?.reflex_json ?? slot.reflex_json) || "[]") as string[];
-  } catch {
-    used = [];
+  // COR-05: não assume nem sobrescreve slot pertencente a outro projeto/sessão.
+  if (existing && (existing.project_id !== project.id || (existing.session_id && existing.session_id !== input.sessionID))) {
+    return { slotID: id, queued: false };
   }
-  const usedIDs = used.filter((noteID): noteID is string => typeof noteID === "string");
+
   const payload = JSON.stringify({ slotID: id });
+  const txState: { result: "replay" | "ownership" | "done" } = { result: "done" };
 
   store.tx(() => {
+    const current = store.get<SlotRow>("SELECT * FROM slots WHERE id = ?", [id]);
+    if (current?.end_hash && current.end_hash === endHash) {
+      txState.result = "replay";
+      return;
+    }
+    if (current && (current.project_id !== project.id || (current.session_id && current.session_id !== input.sessionID))) {
+      txState.result = "ownership";
+      return;
+    }
+    if (current) {
+      store.run(
+        `UPDATE slots SET message_id = COALESCE(?, message_id), ts = ?, branch = ?,
+                          commit_sha = ?, user_text = ?, assistant_text = ?, actions_text = ?, tools_json = ?,
+                          files_json = ?, commands_json = ?, errors_json = ? WHERE id = ?`,
+        [
+          input.messageID ?? null,
+          ts,
+          input.branch ?? current.branch,
+          input.commit ?? current.commit_sha,
+          userText || current.user_text,
+          assistantText,
+          actions.join("\n"),
+          JSON.stringify(tools),
+          JSON.stringify(files),
+          JSON.stringify(commands),
+          JSON.stringify(errors),
+          id,
+        ],
+      );
+    } else {
+      store.run(
+        `INSERT INTO slots(id, project_id, session_id, message_id, turn_index, ts, branch, commit_sha, user_text,
+                           assistant_text, actions_text, tools_json, files_json, commands_json, errors_json, created_at)
+         VALUES(?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          id,
+          project.id,
+          input.sessionID,
+          input.messageID ?? null,
+          ts,
+          input.branch ?? "",
+          input.commit ?? "",
+          userText,
+          assistantText,
+          actions.join("\n"),
+          JSON.stringify(tools),
+          JSON.stringify(files),
+          JSON.stringify(commands),
+          JSON.stringify(errors),
+          ts,
+        ],
+      );
+    }
+    const slot = store.get<SlotRow>("SELECT * FROM slots WHERE id = ?", [id])!;
+    store.indexSlot(slot);
+
+    let used: string[] = [];
+    try {
+      used = JSON.parse((current?.reflex_json ?? slot.reflex_json) || "[]") as string[];
+    } catch {
+      used = [];
+    }
+    const usedIDs = used.filter((noteID): noteID is string => typeof noteID === "string");
     touchSessionTurn(store, input.sessionID, ts);
     markNotesUsed(store, usedIDs, ts);
     if (checklistIDs.length) {
@@ -330,6 +342,9 @@ export function endTurn(store: Store, config: Config, input: EndTurnInput): { sl
     }
     store.run("UPDATE slots SET end_hash = ?, updated_at = ? WHERE id = ?", [endHash, ts, id]);
   });
+
+  if (txState.result === "replay") return { slotID: id, queued: false, reused: true, idempotent: true };
+  if (txState.result === "ownership") return { slotID: id, queued: false };
 
   // Debounced idempotent refresh: catches shell/bash edits too, without creating commits when nothing changed.
   maybeScheduleMapRefresh(store, config, project.id);

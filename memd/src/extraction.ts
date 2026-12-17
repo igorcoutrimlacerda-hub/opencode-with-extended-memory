@@ -9,7 +9,7 @@ import { NOTE_TYPES } from "./core/types.ts";
 import { searchNotes } from "./core/search.ts";
 import { extractEpisodePrompt, extractTurnPrompt, generateText, LLMError, llmBlocked, llmProviderName, markLLMBlocked, auxUsageToday } from "./llm.ts";
 import { isExternalProcessingAllowed } from "./core/privacy.ts";
-import { parseTools } from "./core/verify.ts";
+import { locateEvidence, parseTools } from "./core/verify.ts";
 
 export interface ExtractResult {
   notes: number;
@@ -62,18 +62,31 @@ function applyProposals(
   slot: SlotRow,
   proposals: NoteProposal[],
   source: string,
+  allowScopeGlobal: boolean,
 ): ExtractResult {
   const result: ExtractResult = { notes: 0, duplicates: 0, rejected: 0, tasks: 0, source: "deterministico" };
   for (const proposal of proposals) {
-    const saved = saveVerifiedNote(store, project, slot, proposal, { source }, config.embeddings);
+    const location = locateEvidence(slot, proposal.evidence);
+    // SEC-06: durable model/user proposals backed only by tool/file output are never trusted as global.
+    const toolBacked = location.ok && location.evidenceType === "ferramenta";
+    const safeProposal = toolBacked ? { ...proposal, scope: "projeto" as Scope } : proposal;
+    const saved = saveVerifiedNote(
+      store,
+      project,
+      slot,
+      safeProposal,
+      { source, allowScopeGlobal: allowScopeGlobal && !toolBacked },
+      config.embeddings,
+    );
     if (saved.note) saved.duplicate ? result.duplicates++ : result.notes++;
     else result.rejected++;
   }
   return result;
 }
 
-function sanitizeProposals(raw: unknown, config: Config): NoteProposal[] {
+export function sanitizeProposals(raw: unknown, config: Config): NoteProposal[] {
   if (!Array.isArray(raw)) return [];
+  const allowGlobal = config.llm.allowGlobalScope === true;
   const out: NoteProposal[] = [];
   for (const item of raw.slice(0, Math.max(1, config.llm.maxNotesPerTurn))) {
     if (!item || typeof item !== "object") continue;
@@ -82,7 +95,9 @@ function sanitizeProposals(raw: unknown, config: Config): NoteProposal[] {
     const evidence = typeof value.evidence === "string" ? value.evidence : "";
     if (statement.length < 6 || evidence.length < 6) continue;
     const type = typeof value.type === "string" && (NOTE_TYPES as string[]).includes(value.type) ? (value.type as NoteProposal["type"]) : undefined;
-    const scope: Scope | undefined = value.scope === "global" ? "global" : value.scope === "projeto" ? "projeto" : undefined;
+    // SEC-06: model-proposed global scope is blocked by default; only explicit opt-in keeps it.
+    const scope: Scope | undefined =
+      value.scope === "global" ? (allowGlobal ? "global" : "projeto") : value.scope === "projeto" ? "projeto" : undefined;
     const files = Array.isArray(value.files) ? value.files.filter((file): file is string => typeof file === "string") : [];
     out.push({
       statement: statement.slice(0, 300),
@@ -150,7 +165,8 @@ export async function extractTurn(store: Store, config: Config, slotID: string):
   };
 
   const deterministicProposalsList = deterministicProposals(slot);
-  const deterministic = applyProposals(store, config, project, slot, deterministicProposalsList, "deterministico");
+  // Deterministic proposals come from the user's own text (authority: usuario); tool evidence is still downgraded by saveVerifiedNote.
+  const deterministic = applyProposals(store, config, project, slot, deterministicProposalsList, "deterministico", true);
   if (!isExternalProcessingAllowed(config, project.id)) return deterministic;
   const blocked = llmBlocked(store, config);
   if (!config.llm.enabled || blocked.blocked) {
@@ -188,7 +204,7 @@ export async function extractTurn(store: Store, config: Config, slotID: string):
     const model =
       proposals.length === 0
         ? ({ notes: 0, duplicates: 0, rejected: 0, tasks: 0, source: "modelo" } as ExtractResult)
-        : applyProposals(store, config, project, slot, proposals, "extrator");
+        : applyProposals(store, config, project, slot, proposals, "extrator", config.llm.allowGlobalScope === true);
     let tasks = 0;
     if (Array.isArray(parsed.tasks)) {
       for (const task of parsed.tasks.slice(0, 3) as TaskProposal[]) {

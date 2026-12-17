@@ -1,5 +1,16 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { basename, dirname, join, posix, resolve, sep } from "node:path";
 import type { Config } from "./config.ts";
 import type { EpisodeRow, NoteRow, ProjectRow, Store, TaskRow } from "./db.ts";
@@ -16,7 +27,7 @@ import {
   renderProjectMapJson,
   renderProjectMapMarkdown,
 } from "./maps.ts";
-import { expandHome, fmtDay, normalizeWs, now, randomId, sha1 } from "./util.ts";
+import { clip, expandHome, fmtDay, normalizeWs, now, randomId, sha1 } from "./util.ts";
 import { getLatestSnapshot, moduleSnapshotSlug, renderSnapshotMarkdown } from "./snapshot.ts";
 
 interface LedgerEventRow {
@@ -284,11 +295,129 @@ export interface FlushResult {
   reason?: string;
 }
 
+const LEDGER_LOCK_TTL_MS = 60_000;
+const LEDGER_LOCK_WAIT_MS = 20_000;
+const LEDGER_LOCK_POLL_MS = 25;
+
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+interface ProjectLedgerLock {
+  path: string;
+  token: string;
+}
+
+/** Lockfile por projeto pai (fora do repo Git para não ser versionado), com TTL/stale detection. */
+function acquireProjectLedgerLock(dir: string): { lock?: ProjectLedgerLock; reason?: string } {
+  const lockPath = `${dir}.lock`;
+  mkdirSync(dirname(lockPath), { recursive: true });
+  const token = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
+  const deadline = Date.now() + LEDGER_LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      const fd = openSync(lockPath, "wx");
+      try {
+        writeFileSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now(), token }));
+      } finally {
+        closeSync(fd);
+      }
+      return { lock: { path: lockPath, token } };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    let stale = false;
+    let exists = true;
+    try {
+      const stat = statSync(lockPath);
+      if (Date.now() - stat.mtimeMs > LEDGER_LOCK_TTL_MS) {
+        stale = true;
+      } else {
+        try {
+          const parsed = JSON.parse(readFileSync(lockPath, "utf8")) as { ts?: unknown };
+          if (typeof parsed.ts === "number" && Date.now() - parsed.ts > LEDGER_LOCK_TTL_MS) stale = true;
+        } catch {
+          // lock em escrita/legado: usa mtime
+        }
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") exists = false;
+    }
+    if (!exists) continue;
+    if (stale) {
+      try {
+        rmSync(lockPath, { force: true });
+      } catch {
+        // corrida com outro processo; tenta novamente
+      }
+      continue;
+    }
+    if (Date.now() >= deadline) return { reason: "lock_ocupado" };
+    sleepSync(LEDGER_LOCK_POLL_MS);
+  }
+}
+
+function releaseProjectLedgerLock(lock: ProjectLedgerLock): void {
+  try {
+    const raw = readFileSync(lock.path, "utf8");
+    if (raw.includes(lock.token)) rmSync(lock.path, { force: true });
+  } catch {
+    // lock já removido (stale ou por outro processo)
+  }
+}
+
+function scheduleLedgerRetry(store: Store, projectID: string, attempts: number): void {
+  const ts = now();
+  const delay = Math.min(60_000, 2_000 * 2 ** Math.min(5, Math.max(0, attempts - 1)));
+  const runAfter = ts + delay;
+  const pending = store.get<{ id: string }>(
+    "SELECT id FROM jobs WHERE kind = 'ledger_commit' AND project_id = ? AND state = 'pendente' LIMIT 1",
+    [projectID],
+  );
+  if (pending) {
+    store.run(
+      "UPDATE jobs SET run_after = CASE WHEN run_after > ? THEN run_after ELSE ? END, updated_at = ? WHERE id = ?",
+      [runAfter, runAfter, ts, pending.id],
+    );
+    return;
+  }
+  store.enqueue({ kind: "ledger_commit", projectID, payload: { retry: true }, runAfter });
+}
+
+/** COR-03: sem commit comprovado, mantém eventos pendentes com last_error e agenda retry. */
+function deferLedgerEvents(store: Store, projectID: string, events: LedgerEventRow[], message: string): void {
+  const ts = now();
+  const error = clip(message, 500);
+  store.tx(() => {
+    for (const event of events) {
+      store.run(
+        "UPDATE ledger_events SET status = 'pendente', attempts = attempts + 1, commit_sha = NULL, last_error = ?, updated_at = ? WHERE id = ? AND status = 'pendente'",
+        [error, ts, event.id],
+      );
+    }
+  });
+  const maxAttempts = events.reduce((max, event) => Math.max(max, event.attempts), 0) + 1;
+  scheduleLedgerRetry(store, projectID, maxAttempts);
+}
+
 export function flushProjectLedger(store: Store, config: Config, projectID: string): FlushResult {
   if (!config.git.enabled) {
-    store.run("UPDATE ledger_events SET status = 'ignorado', updated_at = ? WHERE project_id = ? AND status = 'pendente'", [now(), projectID]);
+    store.tx(() => {
+      store.run("UPDATE ledger_events SET status = 'ignorado', updated_at = ? WHERE project_id = ? AND status = 'pendente'", [now(), projectID]);
+    });
     return { committed: false, reason: "git_desativado" };
   }
+  const dir = projectRepoDir(config, projectID);
+  const acquired = acquireProjectLedgerLock(dir);
+  if (!acquired.lock) return { committed: false, reason: acquired.reason ?? "lock_ocupado" };
+  try {
+    return flushProjectLedgerLocked(store, config, projectID, dir);
+  } finally {
+    releaseProjectLedgerLock(acquired.lock);
+  }
+}
+
+function flushProjectLedgerLocked(store: Store, config: Config, projectID: string, dir: string): FlushResult {
   const events = store.all<LedgerEventRow>(
     "SELECT * FROM ledger_events WHERE project_id = ? AND status = 'pendente' ORDER BY ts, id LIMIT 500",
     [projectID],
@@ -296,137 +425,148 @@ export function flushProjectLedger(store: Store, config: Config, projectID: stri
   if (events.length === 0) return { committed: false, reason: "sem_eventos" };
 
   const project = store.get<ProjectRow>("SELECT * FROM projects WHERE id = ?", [projectID]);
-  const dir = projectRepoDir(config, projectID);
-  ensureRepo(config, dir);
-  const firstCommit = !hasHead(dir);
-  const snapshotAll = firstCommit || events.some((event) => event.kind === "ledger.snapshot");
   const paths: string[] = [];
-  const affected = new Set<string>();
-
-  for (const event of events) {
-    const date = fmtDay(event.ts);
-    const rel = `events/${date}/${event.ts}-${event.id}.json`;
-    const file = join(dir, rel);
-    writeIfChanged(
-      file,
-      `${JSON.stringify(
-        {
-          id: event.id,
-          projectID: event.project_id,
-          sessionID: event.session_id,
-          ts: event.ts,
-          kind: event.kind,
-          entityType: event.entity_type,
-          entityID: event.entity_id,
-          payload: eventPayload(event),
-        },
-        null,
-        2,
-      )}\n`,
-    );
-    paths.push(rel);
-    if (event.entity_type && event.entity_id) affected.add(`${event.entity_type}:${event.entity_id}`);
-  }
-
-  if (snapshotAll) {
-    for (const row of store.all<{ id: string }>("SELECT id FROM notes WHERE project_id = ? AND valid = 1", [projectID])) {
-      affected.add(`note:${row.id}`);
-    }
-    for (const row of store.all<{ id: string }>("SELECT id FROM tasks WHERE project_id = ?", [projectID])) {
-      affected.add(`task:${row.id}`);
-    }
-    for (const row of store.all<{ id: string }>("SELECT id FROM episodes WHERE project_id = ?", [projectID])) {
-      affected.add(`episode:${row.id}`);
-    }
-    for (const row of store.all<{ id: string }>("SELECT id FROM plans WHERE project_id = ?", [projectID])) {
-      affected.add(`plan:${row.id}`);
-    }
-    if (getProjectMap(store, projectID)) affected.add(`map:${projectID}`);
-    if (getLatestSnapshot(store, projectID)) affected.add(`snapshot:${projectID}`);
-    writeIfChanged(
-      join(dir, "project.json"),
-      `${JSON.stringify(
-        { id: project?.id ?? projectID, name: project?.name ?? "", directory: project?.directory ?? "", remote: project?.remote ?? "", updatedAt: now() },
-        null,
-        2,
-      )}\n`,
-    );
-    paths.push("project.json");
-  }
-
   const entityPaths = new Map<string, string>();
-  for (const key of affected) {
-    const [type, id] = key.split(":", 2);
-    if (!id) continue;
-    if (type === "note") {
-      writeNoteSnapshot(store, dir, projectID, id, paths);
-      entityPaths.set(key, `notes/${id}.json`);
-    } else if (type === "task") {
-      writeTaskSnapshot(store, dir, projectID, id, paths);
-      entityPaths.set(key, `tasks/${id}.json`);
-    } else if (type === "episode") {
-      writeEpisodeSnapshot(store, dir, projectID, id, paths);
-      entityPaths.set(key, `episodes/${id}.json`);
-    } else if (type === "plan") {
-      writePlanSnapshot(store, dir, projectID, id, paths);
-      entityPaths.set(key, `plans/${id}/plan.md`);
-    } else if (type === "map") {
-      writeProjectMapSnapshot(store, dir, projectID, paths);
-      entityPaths.set(key, "maps/project.md");
-    } else if (type === "snapshot") {
-      writeSnapshotFiles(store, dir, projectID, paths);
-      entityPaths.set(key, "snapshot/project.snapshot.json");
+  let sha: string | undefined;
+
+  try {
+    ensureRepo(config, dir);
+    const firstCommit = !hasHead(dir);
+    const snapshotAll = firstCommit || events.some((event) => event.kind === "ledger.snapshot");
+    const affected = new Set<string>();
+
+    for (const event of events) {
+      const date = fmtDay(event.ts);
+      const rel = `events/${date}/${event.ts}-${event.id}.json`;
+      const file = join(dir, rel);
+      writeIfChanged(
+        file,
+        `${JSON.stringify(
+          {
+            id: event.id,
+            projectID: event.project_id,
+            sessionID: event.session_id,
+            ts: event.ts,
+            kind: event.kind,
+            entityType: event.entity_type,
+            entityID: event.entity_id,
+            payload: eventPayload(event),
+          },
+          null,
+          2,
+        )}\n`,
+      );
+      paths.push(rel);
+      if (event.entity_type && event.entity_id) affected.add(`${event.entity_type}:${event.entity_id}`);
     }
+
+    if (snapshotAll) {
+      for (const row of store.all<{ id: string }>("SELECT id FROM notes WHERE project_id = ? AND valid = 1", [projectID])) {
+        affected.add(`note:${row.id}`);
+      }
+      for (const row of store.all<{ id: string }>("SELECT id FROM tasks WHERE project_id = ?", [projectID])) {
+        affected.add(`task:${row.id}`);
+      }
+      for (const row of store.all<{ id: string }>("SELECT id FROM episodes WHERE project_id = ?", [projectID])) {
+        affected.add(`episode:${row.id}`);
+      }
+      for (const row of store.all<{ id: string }>("SELECT id FROM plans WHERE project_id = ?", [projectID])) {
+        affected.add(`plan:${row.id}`);
+      }
+      if (getProjectMap(store, projectID)) affected.add(`map:${projectID}`);
+      if (getLatestSnapshot(store, projectID)) affected.add(`snapshot:${projectID}`);
+      writeIfChanged(
+        join(dir, "project.json"),
+        `${JSON.stringify(
+          { id: project?.id ?? projectID, name: project?.name ?? "", directory: project?.directory ?? "", remote: project?.remote ?? "", updatedAt: now() },
+          null,
+          2,
+        )}\n`,
+      );
+      paths.push("project.json");
+    }
+
+    for (const key of affected) {
+      const [type, id] = key.split(":", 2);
+      if (!id) continue;
+      if (type === "note") {
+        writeNoteSnapshot(store, dir, projectID, id, paths);
+        entityPaths.set(key, `notes/${id}.json`);
+      } else if (type === "task") {
+        writeTaskSnapshot(store, dir, projectID, id, paths);
+        entityPaths.set(key, `tasks/${id}.json`);
+      } else if (type === "episode") {
+        writeEpisodeSnapshot(store, dir, projectID, id, paths);
+        entityPaths.set(key, `episodes/${id}.json`);
+      } else if (type === "plan") {
+        writePlanSnapshot(store, dir, projectID, id, paths);
+        entityPaths.set(key, `plans/${id}/plan.md`);
+      } else if (type === "map") {
+        writeProjectMapSnapshot(store, dir, projectID, paths);
+        entityPaths.set(key, "maps/project.md");
+      } else if (type === "snapshot") {
+        writeSnapshotFiles(store, dir, projectID, paths);
+        entityPaths.set(key, "snapshot/project.snapshot.json");
+      }
+    }
+
+    git(dir, ["add", "-A"]);
+    let staged = "";
+    try {
+      staged = git(dir, ["diff", "--cached", "--name-only"]);
+    } catch {
+      staged = "";
+    }
+    if (staged.length > 0) {
+      const kinds = [...new Set(events.map((event) => event.kind))];
+      const message = `memoria(${projectID.slice(0, 12)}): ${events.length} evento(s) [${kinds.slice(0, 6).join(", ")}]`;
+      git(dir, [
+        "-c",
+        `user.name=${config.git.authorName}`,
+        "-c",
+        `user.email=${config.git.authorEmail}`,
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-q",
+        "-m",
+        message,
+      ]);
+      sha = git(dir, ["rev-parse", "HEAD"]);
+    } else {
+      // Reconciliação: commit já existe no Git mas confirmação SQLite foi perdida.
+      // Só atribui SHA quando TODOS os eventos pendentes estão comprovadamente no HEAD.
+      const shaCand = hasHead(dir) ? git(dir, ["rev-parse", "HEAD"]) : undefined;
+      if (shaCand && events.length > 0) {
+        const allPresent = events.every((event) => {
+          const rel = `events/${fmtDay(event.ts)}/${event.ts}-${event.id}.json`;
+          try {
+            git(dir, ["cat-file", "-e", `${shaCand}:${rel}`]);
+            return true;
+          } catch {
+            return false;
+          }
+        });
+        if (allPresent) sha = shaCand;
+      }
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    deferLedgerEvents(store, projectID, events, `falha_git: ${message}`);
+    return { committed: false, reason: clip(`falha_git: ${message}`, 300), events: events.length };
   }
 
-  git(dir, ["add", "-A"]);
-  let staged = "";
-  try {
-    staged = git(dir, ["diff", "--cached", "--name-only"]);
-  } catch {
-    staged = "";
-  }
-  let sha: string | undefined;
-  if (staged.length > 0) {
-    const kinds = [...new Set(events.map((event) => event.kind))];
-    const message = `memoria(${projectID.slice(0, 12)}): ${events.length} evento(s) [${kinds.slice(0, 6).join(", ")}]`;
-    git(dir, [
-      "-c",
-      `user.name=${config.git.authorName}`,
-      "-c",
-      `user.email=${config.git.authorEmail}`,
-      "-c",
-      "commit.gpgsign=false",
-      "commit",
-      "-q",
-      "-m",
-      message,
-    ]);
-    sha = git(dir, ["rev-parse", "HEAD"]);
-  } else {
-    // Reconciliação: commit já existe no Git mas confirmação SQLite foi perdida.
-    // Só atribui SHA quando TODOS os eventos pendentes estão comprovadamente no HEAD.
-    const shaCand = hasHead(dir) ? git(dir, ["rev-parse", "HEAD"]) : undefined;
-    if (shaCand && events.length > 0) {
-      const allPresent = events.every((event) => {
-        const rel = `events/${fmtDay(event.ts)}/${event.ts}-${event.id}.json`;
-        try {
-          git(dir, ["cat-file", "-e", `${shaCand}:${rel}`]);
-          return true;
-        } catch {
-          return false;
-        }
-      });
-      if (allPresent) sha = shaCand;
-    }
+  if (!sha) {
+    deferLedgerEvents(store, projectID, events, "commit_git_nao_confirmado");
+    return { committed: false, reason: "commit_git_nao_confirmado", events: events.length };
   }
 
   const ts = now();
-  if (sha) {
-    const commitSha: string = sha;
+  const commitSha = sha;
+  store.tx(() => {
     for (const event of events) {
       store.run("UPDATE ledger_events SET status = 'commitado', commit_sha = ?, last_error = NULL, updated_at = ? WHERE id = ?", [
-        sha,
+        commitSha,
         ts,
         event.id,
       ]);
@@ -434,7 +574,7 @@ export function flushProjectLedger(store: Store, config: Config, projectID: stri
     store.run(
       "INSERT OR REPLACE INTO ledger_commits(sha, project_id, ts, kind, summary, event_count, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)",
       [
-        sha,
+        commitSha,
         projectID,
         ts,
         [...new Set(events.map((event) => event.kind))].join(","),
@@ -479,21 +619,15 @@ export function flushProjectLedger(store: Store, config: Config, projectID: stri
         }
       }
     }
-  } else {
-    // Fallback conservador: sem commit comprovado correspondente.
-    for (const event of events) {
-      store.run("UPDATE ledger_events SET status = 'commitado', updated_at = ? WHERE id = ?", [ts, event.id]);
+    // Record hashes of snapshot files written by the daemon so reverse sync ignores its own writes.
+    for (const rel of paths) {
+      if (!rel.startsWith("notes/") && !rel.startsWith("plans/")) continue;
+      if (!rel.endsWith(".json")) continue;
+      const full = join(dir, rel);
+      if (existsSync(full)) syncPathHash(store, projectID, rel, sha1(readFileSync(full, "utf8")), ts);
+      else store.run("DELETE FROM ledger_sync WHERE project_id = ? AND path = ?", [projectID, rel]);
     }
-  }
-
-  // Record hashes of snapshot files written by the daemon so reverse sync ignores its own writes.
-  for (const rel of paths) {
-    if (!rel.startsWith("notes/") && !rel.startsWith("plans/")) continue;
-    if (!rel.endsWith(".json")) continue;
-    const full = join(dir, rel);
-    if (existsSync(full)) syncPathHash(store, projectID, rel, sha1(readFileSync(full, "utf8")), ts);
-    else store.run("DELETE FROM ledger_sync WHERE project_id = ? AND path = ?", [projectID, rel]);
-  }
+  });
 
   const remaining = store.get<{ n: number }>(
     "SELECT COUNT(*) AS n FROM ledger_events WHERE project_id = ? AND status = 'pendente'",
@@ -502,9 +636,9 @@ export function flushProjectLedger(store: Store, config: Config, projectID: stri
   if (remaining > 0) {
     store.enqueue({ kind: "ledger_commit", projectID, payload: {}, runAfter: now() });
   }
-  if (sha) maybeScheduleGraphRebuild(store, config, projectID);
+  maybeScheduleGraphRebuild(store, config, projectID);
 
-  return { committed: Boolean(sha), sha, events: events.length, files: paths.length };
+  return { committed: true, sha: commitSha, events: events.length, files: paths.length };
 }
 
 export interface RestoreResult {
@@ -555,7 +689,18 @@ export function restoreFromLedger(
   }
 
   if (entityType === "plan") {
-    const plan = restorePlanSnapshot(store, projectID, snapshot);
+    // COR-09: rejeita entityID/planId inválido ou divergente e bloqueia sobrescrita cross-project.
+    if (!entityID || !/^[A-Za-z0-9._-]+$/.test(entityID)) {
+      return { restored: false, entityType, entityID, reason: "id_invalido" };
+    }
+    if (typeof snapshot.planId !== "string" || snapshot.planId !== entityID) {
+      return { restored: false, entityType, entityID, reason: "plan_id_divergente" };
+    }
+    const existingPlan = store.get<{ project_id: string }>("SELECT project_id FROM plans WHERE id = ?", [entityID]);
+    if (existingPlan && existingPlan.project_id !== projectID) {
+      return { restored: false, entityType, entityID, reason: "plano_de_outro_projeto" };
+    }
+    const plan = restorePlanSnapshot(store, projectID, snapshot, entityID);
     if (!plan) return { restored: false, entityType, entityID, reason: "snapshot_invalido" };
     return { restored: true, entityType, entityID, entity: plan };
   }
@@ -771,9 +916,12 @@ export function syncFromGit(store: Store, config: Config, projectID: string): { 
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("snapshot_invalido");
       const snapshot = parsed as Record<string, unknown>;
       const entryID = rel.split("/")[1] ?? "";
+      if (!entryID || !/^[A-Za-z0-9._-]+$/.test(entryID)) throw new Error("id_invalido");
       if (typeof snapshot.planId !== "string" || snapshot.planId !== entryID) throw new Error("plan_id_invalido");
       if (snapshot.steps !== undefined && !Array.isArray(snapshot.steps)) throw new Error("steps_invalidos");
-      const plan = restorePlanSnapshot(store, projectID, snapshot);
+      const existingPlan = store.get<{ project_id: string }>("SELECT project_id FROM plans WHERE id = ?", [entryID]);
+      if (existingPlan && existingPlan.project_id !== projectID) throw new Error("plano_de_outro_projeto");
+      const plan = restorePlanSnapshot(store, projectID, snapshot, entryID);
       if (!plan) throw new Error("snapshot_invalido");
       syncPathHash(store, projectID, rel, hash, ts);
       result.updated++;

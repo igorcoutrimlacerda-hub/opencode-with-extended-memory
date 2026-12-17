@@ -27,6 +27,8 @@ export interface Config {
     aliasMinImportance: number;
     aliasBatchSize: number;
     skipTrivialTurns: boolean;
+    /** SEC-06: model-proposed global scope is blocked unless explicitly enabled. */
+    allowGlobalScope: boolean;
   };
   sleep: {
     idleMinutes: number;
@@ -172,6 +174,7 @@ export function defaultConfig(): Config {
       aliasMinImportance: 0.45,
       aliasBatchSize: 24,
       skipTrivialTurns: true,
+      allowGlobalScope: false,
     },
     sleep: { idleMinutes: 30, checkEveryMinutes: 5, maxSlotsPerRun: 200 },
     injection: {

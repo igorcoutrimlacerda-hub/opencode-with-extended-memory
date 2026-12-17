@@ -7,6 +7,39 @@ export interface ChannelResult {
   items: RetrievedItem[];
 }
 
+const AUTHORITY_RANK: Record<string, number> = { usuario: 3, observado: 2, modelo: 1 };
+const VALIDATION_RANK: Record<string, number> = { suportada: 3, parcial: 2 };
+const STATUS_RANK: Record<string, number> = { confirmada: 2, hipotese: 1 };
+
+function lexicalCompare(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * RAG-02: comparador determinístico de qualidade para deduplicação/desempate.
+ * Retorna < 0 quando `a` deve ser preferido sobre `b`.
+ * Ordem: authority (usuario > observado > modelo > outros) > validation (suportada > parcial > outros)
+ * > status (confirmada > hipotese > outros) > não-stale > menor estimatedTokens > desempate estável.
+ */
+export function compareRetrievedPriority(a: RetrievedItem, b: RetrievedItem): number {
+  const authority = (AUTHORITY_RANK[a.authority ?? ""] ?? 0) - (AUTHORITY_RANK[b.authority ?? ""] ?? 0);
+  if (authority !== 0) return -authority;
+  const validation = (VALIDATION_RANK[a.validation ?? ""] ?? 0) - (VALIDATION_RANK[b.validation ?? ""] ?? 0);
+  if (validation !== 0) return -validation;
+  const status = (STATUS_RANK[a.status ?? ""] ?? 0) - (STATUS_RANK[b.status ?? ""] ?? 0);
+  if (status !== 0) return -status;
+  const stale = (a.stale ? 1 : 0) - (b.stale ? 1 : 0);
+  if (stale !== 0) return stale;
+  const tokens = (a.estimatedTokens ?? 0) - (b.estimatedTokens ?? 0);
+  if (tokens !== 0) return tokens;
+  return (
+    lexicalCompare(a.entityType, b.entityType) ||
+    lexicalCompare(a.entityID, b.entityID) ||
+    lexicalCompare(a.channel, b.channel) ||
+    lexicalCompare(a.text, b.text)
+  );
+}
+
 function rerankBoost(item: RetrievedItem): number {
   let value = 1;
   if (item.status === "confirmada") value *= 1.2;
@@ -34,9 +67,8 @@ export function fuseChannels(results: ChannelResult[], config: Config, channelBo
         return;
       }
       existing.fused += rrf;
-      if ((item.authority === "usuario" && existing.item.authority !== "usuario") || item.estimatedTokens < existing.item.estimatedTokens) {
-        existing.item = item;
-      }
+      // RAG-02: escolha determinística por qualidade; authority superior nunca é trocada por item menor.
+      if (compareRetrievedPriority(item, existing.item) < 0) existing.item = item;
     });
   }
   const out = [...merged.values()].map(({ item, fused }) => {
@@ -44,7 +76,7 @@ export function fuseChannels(results: ChannelResult[], config: Config, channelBo
     const adaptive = channelBoosts[item.channel] ?? 1;
     return { ...item, score: Number((reranked * adaptive).toFixed(6)) };
   });
-  out.sort((a, b) => b.score - a.score || a.estimatedTokens - b.estimatedTokens);
+  out.sort((a, b) => b.score - a.score || compareRetrievedPriority(a, b));
   return out;
 }
 

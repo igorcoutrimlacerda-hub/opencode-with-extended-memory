@@ -5,7 +5,7 @@ import { openDb } from "./db.ts";
 import { createApi } from "./http.ts";
 import { reembedNotes } from "./core/embeddings.ts";
 import { resetLLMStateIfChanged } from "./llm.ts";
-import { Worker } from "./jobs.ts";
+import { recoverInterruptedJobs, Worker } from "./jobs.ts";
 import { ensureDir, memdHome, now, writeJsonAtomic } from "./util.ts";
 import { sleepProject } from "./guide.ts";
 
@@ -94,7 +94,7 @@ async function main(): Promise<void> {
   }
   if (existsSync(serviceFile()) && !pidAlive(readService()?.pid)) rmSync(serviceFile(), { force: true });
 
-  store.run("UPDATE jobs SET state = 'pendente', run_after = ?, updated_at = ? WHERE state = 'rodando'", [now(), now()]);
+  recoverInterruptedJobs(store, now());
 
   const worker = args.noWorker ? undefined : new Worker(store, config);
   worker?.start();

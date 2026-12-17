@@ -19,8 +19,55 @@ import { buildProjectSnapshot } from "./snapshot.ts";
 import { scanAttentionSignals } from "./core/attention.ts";
 import { isExternalProcessingAllowed } from "./core/privacy.ts";
 
-const MAX_ATTEMPTS = 6;
+export const MAX_ATTEMPTS = 6;
 const BASE_DELAY = 30_000;
+
+/** COR-06: claim atômico; só vence quem transitar 'pendente' -> 'rodando'. */
+export function claimJob(store: Store, jobID: string, ts = now()): boolean {
+  const result = store.run(
+    "UPDATE jobs SET state = 'rodando', attempts = attempts + 1, updated_at = ? WHERE id = ? AND state = 'pendente'",
+    [ts, jobID],
+  );
+  return result.changes === 1;
+}
+
+/** COR-06: recupera jobs órfãos de 'rodando' incrementando attempts e envenenando no limite. */
+export function recoverInterruptedJobs(store: Store, ts = now()): { requeued: number; failed: number } {
+  return store.tx(() => {
+    const interrupted = store.all<JobRow>("SELECT * FROM jobs WHERE state = 'rodando'");
+    let requeued = 0;
+    let failed = 0;
+    for (const job of interrupted) {
+      const attempts = job.attempts + 1;
+      if (attempts >= MAX_ATTEMPTS) {
+        const changes = store.run(
+          "UPDATE jobs SET state = 'falhou', attempts = ?, last_error = ?, updated_at = ? WHERE id = ? AND state = 'rodando'",
+          [attempts, clip(job.last_error ?? "job_interrompido_no_boot", 500), ts, job.id],
+        ).changes;
+        if (changes === 1) {
+          store.run(
+            "INSERT INTO discard_log(id, project_id, session_id, ts, reason, payload) VALUES(?, ?, ?, ?, 'job_falhou', ?)",
+            [
+              randomId("disc"),
+              job.project_id,
+              job.session_id,
+              ts,
+              JSON.stringify({ kind: job.kind, error: "job_interrompido_no_boot", attempts }),
+            ],
+          );
+          failed++;
+        }
+      } else {
+        const changes = store.run(
+          "UPDATE jobs SET state = 'pendente', attempts = ?, run_after = ?, updated_at = ? WHERE id = ? AND state = 'rodando'",
+          [attempts, ts, ts, job.id],
+        ).changes;
+        if (changes === 1) requeued++;
+      }
+    }
+    return { requeued, failed };
+  });
+}
 
 interface Payload {
   slotID?: string;
@@ -98,8 +145,10 @@ export class Worker {
           [now()],
         );
         if (!job) break;
-        this.store.run("UPDATE jobs SET state = 'rodando', updated_at = ? WHERE id = ?", [now(), job.id]);
-        await this.runJob(job);
+        const claimed = claimJob(this.store, job.id, now());
+        if (!claimed) continue;
+        const runningJob: JobRow = { ...job, state: "rodando", attempts: job.attempts + 1 };
+        await this.runJob(runningJob);
         processed++;
       }
     } finally {
@@ -137,39 +186,40 @@ export class Worker {
     const payload = parsePayload(job);
     try {
       await this.dispatch(job, payload);
-      this.store.run("UPDATE jobs SET state = 'concluido', updated_at = ? WHERE id = ?", [now(), job.id]);
+      this.store.run("UPDATE jobs SET state = 'concluido', updated_at = ? WHERE id = ? AND state = 'rodando'", [now(), job.id]);
     } catch (error) {
       const failure = error as Error;
-      const attempts = job.attempts + 1;
+      // attempts já foi incrementado no claim atômico
+      const attempts = job.attempts;
       let delay = backoff(attempts);
+      const rateLimited = failure instanceof LLMError && failure.rateLimited;
       if (failure instanceof LLMError) {
         if (failure.rateLimited) {
           delay = Math.max(delay, failure.retryAfterMs ?? 30 * 60_000);
           markLLMBlocked(this.store, now() + delay, failure.message, this.config);
-        }
-        if ((failure.permanent || !failure.rateLimited) && attempts >= MAX_ATTEMPTS) {
-          this.markJobFailed(job, attempts, failure.message);
-          return;
         }
         if (failure.permanent) {
           this.markJobFailed(job, attempts, failure.message);
           return;
         }
       }
+      if (attempts >= MAX_ATTEMPTS && !rateLimited) {
+        this.markJobFailed(job, attempts, failure.message);
+        return;
+      }
       this.store.run(
-        "UPDATE jobs SET state = 'pendente', attempts = ?, run_after = ?, last_error = ?, updated_at = ? WHERE id = ?",
+        "UPDATE jobs SET state = 'pendente', attempts = ?, run_after = ?, last_error = ?, updated_at = ? WHERE id = ? AND state = 'rodando'",
         [attempts, now() + delay, clip(failure.message, 500), now(), job.id],
       );
     }
   }
 
   private markJobFailed(job: JobRow, attempts: number, message: string): void {
-    this.store.run("UPDATE jobs SET state = 'falhou', attempts = ?, last_error = ?, updated_at = ? WHERE id = ?", [
-      attempts,
-      clip(message, 500),
-      now(),
-      job.id,
-    ]);
+    const changes = this.store.run(
+      "UPDATE jobs SET state = 'falhou', attempts = ?, last_error = ?, updated_at = ? WHERE id = ? AND state = 'rodando'",
+      [attempts, clip(message, 500), now(), job.id],
+    ).changes;
+    if (changes !== 1) return;
     this.store.run(
       "INSERT INTO discard_log(id, project_id, session_id, ts, reason, payload) VALUES(?, ?, ?, ?, 'job_falhou', ?)",
       [randomId("disc"), job.project_id, job.session_id, now(), JSON.stringify({ kind: job.kind, error: message })],
@@ -251,6 +301,13 @@ export class Worker {
         if (!job.project_id) return;
         if (!this.config.snapshot?.enabled) return;
         buildProjectSnapshot(this.store, job.project_id);
+        // COR-07: rerun solicitado durante a execução fica imediatamente disponível ao término.
+        const ts = now();
+        this.store.run(
+          `UPDATE jobs SET run_after = CASE WHEN run_after > ? THEN ? ELSE run_after END, updated_at = ?
+            WHERE kind = 'snapshot_refresh' AND project_id = ? AND state = 'pendente'`,
+          [ts, ts, ts, job.project_id],
+        );
         return;
       }
       case "reflect": {

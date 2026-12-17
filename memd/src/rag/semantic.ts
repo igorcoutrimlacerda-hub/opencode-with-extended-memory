@@ -9,11 +9,14 @@ function shorten(text: string, max = 160): string {
 }
 
 function formatNoteLine(store: RagContext["store"], note: NoteRow, stale: boolean): string {
-  const prefix = note.status === "hipotese" ? `[hipótese|${note.type}] ` : `[${note.type}] `;
+  // SEC-06: tool-origin notes render as hypotheses requiring revalidation.
+  const toolOrigin = note.evidence_type === "ferramenta";
+  const prefix = note.status === "hipotese" || toolOrigin ? `[hipótese|${note.type}] ` : `[${note.type}] `;
   const files = store.all<{ path: string }>("SELECT path FROM note_files WHERE note_id = ? ORDER BY path LIMIT 2", [note.id]).map((r) => r.path);
   const extra = (store.get<{ n: number }>("SELECT COUNT(*) AS n FROM note_files WHERE note_id = ?", [note.id])?.n ?? 0) - files.length;
   const filesPart = files.length ? ` (${files.join(", ")}${extra > 0 ? ` +${extra}` : ""})` : "";
-  return `- ${prefix}${shorten(note.statement)}${filesPart}${stale ? " [revalidar]" : ""}`;
+  const flag = stale ? " [revalidar]" : toolOrigin ? " [revalidar: origem ferramenta]" : "";
+  return `- ${prefix}${shorten(note.statement)}${filesPart}${flag}`;
 }
 
 export function retrieveSemantic(ctx: RagContext): RetrievedItem[] {

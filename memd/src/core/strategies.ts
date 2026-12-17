@@ -173,93 +173,287 @@ export function listStrategies(
   return out;
 }
 
-export function applyStrategyOutcome(
+export interface ApplyStrategyOutcomeInput {
+  strategyID: string;
+  projectID: string;
+  planID?: string | null;
+  stepID?: string | null;
+  attemptID?: string | null;
+  outcome: "completed" | "failed" | "blocked";
+  evidence?: string;
+  /** Verdadeiro somente quando chamado pela atribuição de resultado real do plano. */
+  measured?: boolean;
+}
+
+export type ApplyStrategyOutcomeResult =
+  | { ok: true; strategy: StrategyView; applicationID?: string; idempotent?: boolean }
+  | { ok: false; error: string };
+
+/**
+ * LEARN-01: registra uma aplicação *medida* de estratégia, vinculada a plano/etapa/tentativa
+ * coerentes no projeto (ou evidência persistida). Idempotente por
+ * (strategy_id, project_id, plan_id, step_id, attempt_id, outcome).
+ * Promoção automática só ocorre quando `measured === true` (via attributeStepOutcome/recordPlanResult).
+ */
+export function applyStrategyOutcome(store: Store, input: ApplyStrategyOutcomeInput): ApplyStrategyOutcomeResult {
+  const row = store.get<StrategyRow>("SELECT * FROM agent_strategies WHERE id = ?", [input.strategyID]);
+  if (!row) return { ok: false, error: "estrategia_inexistente" };
+  if (row.status === "aposentada") return { ok: false, error: "estrategia_aposentada" };
+  if (row.scope === "projeto" && row.project_id !== input.projectID) {
+    return { ok: false, error: "estrategia_fora_do_escopo" };
+  }
+  const outcome = input.outcome;
+  if (outcome !== "completed" && outcome !== "failed" && outcome !== "blocked") {
+    return { ok: false, error: "outcome_invalido" };
+  }
+  const planID = (input.planID ?? "").trim();
+  const stepID = (input.stepID ?? "").trim();
+  let attemptID = (input.attemptID ?? "").trim();
+  const evidenceText = normalizeWs(redact(input.evidence ?? "")).slice(0, 500);
+
+  if (planID || stepID) {
+    if (!planID || !stepID) return { ok: false, error: "plano_e_etapa_obrigatorios" };
+    const plan = store.get<{ id: string }>("SELECT id FROM plans WHERE id = ? AND project_id = ?", [planID, input.projectID]);
+    if (!plan) return { ok: false, error: "plano_inexistente_no_projeto" };
+    const step = store.get<{ id: string; created_at: number }>(
+      "SELECT id, created_at FROM plan_steps WHERE id = ? AND plan_id = ? AND project_id = ?",
+      [stepID, planID, input.projectID],
+    );
+    if (!step) return { ok: false, error: "etapa_inexistente_no_plano" };
+    if (attemptID) {
+      const attempt = store.get<{ id: string }>(
+        "SELECT id FROM plan_step_attempts WHERE id = ? AND project_id = ? AND plan_id = ? AND step_id = ?",
+        [attemptID, input.projectID, planID, stepID],
+      );
+      if (!attempt) return { ok: false, error: "tentativa_inexistente_ou_incoerente" };
+    } else {
+      const attempt = store.get<{ id: string }>(
+        "SELECT id FROM plan_step_attempts WHERE project_id = ? AND plan_id = ? AND step_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1",
+        [input.projectID, planID, stepID],
+      );
+      if (attempt) attemptID = attempt.id;
+    }
+    if (!attemptID) {
+      const applied = store.get<{ attempt_id: string | null }>(
+        "SELECT attempt_id FROM plan_result_applications WHERE project_id = ? AND plan_id = ? AND step_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        [input.projectID, planID, stepID],
+      );
+      if (applied?.attempt_id) {
+        attemptID = applied.attempt_id;
+      } else {
+        const evidenceRow = store.get<{ id: string }>(
+          "SELECT id FROM tool_evidence WHERE project_id = ? AND created_at >= ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+          [input.projectID, step.created_at],
+        );
+        if (!evidenceRow) return { ok: false, error: "execucao_nao_demonstrada" };
+      }
+    }
+  } else {
+    // Sem plano/etapa: exige que a evidência textual referencie um registro persistido do projeto.
+    if (!evidenceText) return { ok: false, error: "execucao_nao_demonstrada" };
+    const evidenceRow =
+      store.get<{ id: string }>("SELECT id FROM tool_evidence WHERE id = ? AND project_id = ?", [evidenceText, input.projectID]) ??
+      store.get<{ id: string }>("SELECT id FROM memory_outcomes WHERE id = ? AND project_id = ?", [evidenceText, input.projectID]);
+    if (!evidenceRow) return { ok: false, error: "execucao_nao_demonstrada" };
+  }
+
+  const replay = (): ApplyStrategyOutcomeResult => {
+    const existing = store.get<{ id: string }>(
+      `SELECT id FROM strategy_applications
+        WHERE strategy_id = ? AND project_id = ? AND plan_id = ? AND step_id = ? AND attempt_id = ? AND outcome = ?
+        ORDER BY rowid LIMIT 1`,
+      [input.strategyID, input.projectID, planID, stepID, attemptID, outcome],
+    );
+    if (!existing) return { ok: false, error: "aplicacao_inexistente" };
+    const current = store.get<StrategyRow>("SELECT * FROM agent_strategies WHERE id = ?", [input.strategyID]) ?? row;
+    return { ok: true, strategy: view(current), applicationID: existing.id, idempotent: true };
+  };
+
+  const existingApplication = store.get<{ id: string }>(
+    `SELECT id FROM strategy_applications
+      WHERE strategy_id = ? AND project_id = ? AND plan_id = ? AND step_id = ? AND attempt_id = ? AND outcome = ?
+      ORDER BY rowid LIMIT 1`,
+    [input.strategyID, input.projectID, planID, stepID, attemptID, outcome],
+  );
+  if (existingApplication) return replay();
+
+  const ts = now();
+  const helpful = row.helpful + (outcome === "completed" ? 1 : 0);
+  const harmful = row.harmful + (outcome === "failed" ? 1 : 0);
+  const neutral = row.neutral + (outcome === "blocked" ? 1 : 0);
+  const applicationID = randomId("sapp");
+  try {
+    store.tx(() => {
+      store.run(
+        `INSERT INTO strategy_applications(id, strategy_id, project_id, plan_id, step_id, attempt_id, outcome, evidence, created_at)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [applicationID, input.strategyID, input.projectID, planID, stepID, attemptID, outcome, evidenceText, ts],
+      );
+      const distinct =
+        store.get<{ n: number }>("SELECT COUNT(DISTINCT project_id) AS n FROM strategy_applications WHERE strategy_id = ?", [
+          input.strategyID,
+        ])?.n ?? 0;
+      const confidence = confidenceOf(helpful, harmful, neutral, distinct);
+      let status = row.status;
+      let promoted = false;
+      if (
+        input.measured === true &&
+        row.status === "candidata" &&
+        row.scope !== "global" &&
+        helpful >= 2 &&
+        helpful > harmful &&
+        distinct >= 2
+      ) {
+        status = "validada";
+        promoted = true;
+      }
+      store.run(
+        `UPDATE agent_strategies SET helpful = ?, harmful = ?, neutral = ?, distinct_projects = ?, confidence = ?,
+           status = ?, last_used_at = ?, updated_at = ? WHERE id = ?`,
+        [helpful, harmful, neutral, distinct, confidence, status, ts, ts, input.strategyID],
+      );
+      if (promoted) {
+        recordLedgerEvent(store, {
+          projectID: input.projectID,
+          kind: "strategy.validated",
+          entityType: "strategy",
+          entityID: input.strategyID,
+          payload: { strategyID: input.strategyID, helpful, harmful, distinctProjects: distinct, confidence },
+        });
+      }
+      recordLedgerEvent(store, {
+        projectID: input.projectID,
+        kind: "strategy.applied",
+        entityType: "strategy",
+        entityID: input.strategyID,
+        payload: {
+          strategyID: input.strategyID,
+          outcome,
+          applicationID,
+          planID,
+          stepID,
+          attemptID,
+          measured: input.measured === true,
+        },
+      });
+    });
+  } catch (error) {
+    // Conflito de UNIQUE por corrida/DB legado: se a aplicação já existe, devolve replay sem mutar.
+    const conflicted =
+      store.get<{ id: string }>(
+        `SELECT id FROM strategy_applications
+          WHERE strategy_id = ? AND project_id = ? AND plan_id = ? AND step_id = ? AND attempt_id = ? AND outcome = ?
+          ORDER BY rowid LIMIT 1`,
+        [input.strategyID, input.projectID, planID, stepID, attemptID, outcome],
+      ) ?? null;
+    if (conflicted) return replay();
+    throw error;
+  }
+  recordStrategyState(
+    store,
+    {
+      strategyID: input.strategyID,
+      projectID: input.projectID,
+      planID,
+      stepID,
+      state: "applied",
+      outcome,
+      evidence: input.evidence,
+    },
+    { recordLedger: false },
+  );
+  recordStrategyState(store, {
+    strategyID: input.strategyID,
+    projectID: input.projectID,
+    planID,
+    stepID,
+    state: "verified",
+    outcome,
+    evidence: input.evidence,
+  });
+  return {
+    ok: true,
+    strategy: view(store.get<StrategyRow>("SELECT * FROM agent_strategies WHERE id = ?", [input.strategyID])!),
+    applicationID,
+  };
+}
+
+/**
+ * LEARN-01: declaração de uso/resultado (endpoint HTTP /v1/strategies/apply e tool `memory_strategy apply`).
+ * Registra apenas a timeline (strategy_tracking) — NUNCA altera contadores, NUNCA cria
+ * strategy_applications e NUNCA valida/promove a estratégia. Crédito medido vem exclusivamente
+ * de recordPlanResult → attributeStepOutcome.
+ */
+export function declareStrategyApplication(
   store: Store,
   input: {
     strategyID: string;
     projectID: string;
     planID?: string | null;
     stepID?: string | null;
-    attemptID?: string | null;
+    sessionID?: string | null;
     outcome: "completed" | "failed" | "blocked";
     evidence?: string;
   },
-): { ok: true; strategy: StrategyView } | { ok: false; error: string } {
+): { ok: true; strategy: StrategyView; tracking?: StrategyTrackingView; declared: true } | { ok: false; error: string } {
   const row = store.get<StrategyRow>("SELECT * FROM agent_strategies WHERE id = ?", [input.strategyID]);
   if (!row) return { ok: false, error: "estrategia_inexistente" };
-  const ts = now();
-  const helpful = row.helpful + (input.outcome === "completed" ? 1 : 0);
-  const harmful = row.harmful + (input.outcome === "failed" ? 1 : 0);
-  const neutral = row.neutral + (input.outcome === "blocked" ? 1 : 0);
-  const applicationID = randomId("sapp");
-  store.tx(() => {
-    store.run(
-      `INSERT INTO strategy_applications(id, strategy_id, project_id, plan_id, step_id, attempt_id, outcome, evidence, created_at)
-       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        applicationID,
-        input.strategyID,
-        input.projectID,
-        input.planID ?? "",
-        input.stepID ?? "",
-        input.attemptID ?? "",
-        input.outcome,
-        normalizeWs(redact(input.evidence ?? "")).slice(0, 500),
-        ts,
-      ],
+  if (row.status === "aposentada") return { ok: false, error: "estrategia_aposentada" };
+  if (row.scope === "projeto" && row.project_id !== input.projectID) {
+    return { ok: false, error: "estrategia_fora_do_escopo" };
+  }
+  const outcome = input.outcome;
+  if (outcome !== "completed" && outcome !== "failed" && outcome !== "blocked") {
+    return { ok: false, error: "outcome_invalido" };
+  }
+  let planID = (input.planID ?? "").trim();
+  let stepID = (input.stepID ?? "").trim();
+  if (planID || stepID) {
+    if (!planID || !stepID) return { ok: false, error: "plano_e_etapa_obrigatorios" };
+    const plan = store.get<{ id: string }>("SELECT id FROM plans WHERE id = ? AND project_id = ?", [planID, input.projectID]);
+    if (!plan) return { ok: false, error: "plano_inexistente_no_projeto" };
+    const step = store.get<{ id: string }>(
+      "SELECT id FROM plan_steps WHERE id = ? AND plan_id = ? AND project_id = ?",
+      [stepID, planID, input.projectID],
     );
-    const distinct =
-      store.get<{ n: number }>("SELECT COUNT(DISTINCT project_id) AS n FROM strategy_applications WHERE strategy_id = ?", [
-        input.strategyID,
-      ])?.n ?? 0;
-    const confidence = confidenceOf(helpful, harmful, neutral, distinct);
-    let status = row.status;
-    let promoted = false;
-    if (row.status === "candidata" && row.scope !== "global" && helpful >= 2 && helpful > harmful && distinct >= 2) {
-      status = "validada";
-      promoted = true;
-    }
-    store.run(
-      `UPDATE agent_strategies SET helpful = ?, harmful = ?, neutral = ?, distinct_projects = ?, confidence = ?,
-         status = ?, last_used_at = ?, updated_at = ? WHERE id = ?`,
-      [helpful, harmful, neutral, distinct, confidence, status, ts, ts, input.strategyID],
+    if (!step) return { ok: false, error: "etapa_inexistente_no_plano" };
+  } else {
+    const active = store.get<{ id: string; current_step_id: string | null }>(
+      "SELECT id, current_step_id FROM plans WHERE project_id = ? AND status = 'ativo' ORDER BY updated_at DESC LIMIT 1",
+      [input.projectID],
     );
-    if (promoted) {
-      recordLedgerEvent(store, {
-        projectID: input.projectID,
-        kind: "strategy.validated",
-        entityType: "strategy",
-        entityID: input.strategyID,
-        payload: { strategyID: input.strategyID, helpful, harmful, distinctProjects: distinct, confidence },
-      });
+    if (active) {
+      planID = active.id;
+      stepID = active.current_step_id ?? "";
     }
-    recordLedgerEvent(store, {
-      projectID: input.projectID,
-      kind: "strategy.applied",
-      entityType: "strategy",
-      entityID: input.strategyID,
-      payload: { strategyID: input.strategyID, outcome: input.outcome, applicationID },
-    });
-  });
-  recordStrategyState(store, {
+  }
+  const evidenceText = normalizeWs(redact(input.evidence ?? "")).slice(0, 500);
+  const existing = store.get<StrategyTrackingRow>(
+    "SELECT * FROM strategy_tracking WHERE strategy_id = ? AND project_id = ? AND step_id = ?",
+    [input.strategyID, input.projectID, stepID],
+  );
+  if (
+    existing &&
+    existing.applied_at !== null &&
+    existing.outcome === outcome &&
+    existing.evidence === evidenceText &&
+    existing.plan_id === planID
+  ) {
+    const current = store.get<StrategyRow>("SELECT * FROM agent_strategies WHERE id = ?", [input.strategyID]) ?? row;
+    return { ok: true, strategy: view(current), tracking: trackingView(existing), declared: true };
+  }
+  const tracking = recordStrategyState(store, {
     strategyID: input.strategyID,
     projectID: input.projectID,
-    planID: input.planID,
-    stepID: input.stepID,
+    planID,
+    stepID,
+    sessionID: input.sessionID,
     state: "applied",
-    outcome: input.outcome,
+    outcome,
     evidence: input.evidence,
   });
-  recordStrategyState(store, {
-    strategyID: input.strategyID,
-    projectID: input.projectID,
-    planID: input.planID,
-    stepID: input.stepID,
-    state: "verified",
-    outcome: input.outcome,
-    evidence: input.evidence,
-  });
-  return { ok: true, strategy: view(store.get<StrategyRow>("SELECT * FROM agent_strategies WHERE id = ?", [input.strategyID])!) };
+  const current = store.get<StrategyRow>("SELECT * FROM agent_strategies WHERE id = ?", [input.strategyID]) ?? row;
+  return { ok: true, strategy: view(current), ...(tracking ? { tracking } : {}), declared: true };
 }
 
 export function validateStrategy(
@@ -406,6 +600,7 @@ export function recordStrategyState(
     outcome?: string;
     evidence?: string;
   },
+  options: { recordLedger?: boolean } = {},
 ): StrategyTrackingView | undefined {
   const strategy = store.get<{ id: string }>("SELECT id FROM agent_strategies WHERE id = ?", [input.strategyID]);
   if (!strategy) return undefined;
@@ -454,7 +649,10 @@ export function recordStrategyState(
       ],
     );
   }
-  if (input.state === "selected" || input.state === "applied" || input.state === "verified") {
+  if (
+    options.recordLedger !== false &&
+    (input.state === "selected" || input.state === "applied" || input.state === "verified")
+  ) {
     recordLedgerEvent(store, {
       projectID: input.projectID,
       kind: `strategy.${input.state}`,

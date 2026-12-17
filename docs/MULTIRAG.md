@@ -51,6 +51,7 @@ Cada canal devolve `RetrievedItem` (`rag/types.ts`) com entidade, texto compacto
 - `ral/fusion.ts`: RRF (`1/(rrfK + rank)`), deduplicação por `entityType:entityID` e rerank determinístico (status confirmada/hipótese, authority usuário/observado/modelo, validation, stale).
 - `rag/budget.ts`: cotas iniciais (`planning 14%`, `procedural 7%`, `semantic 25%`, `episodic 16%`, `temporal 6%`, `code 15%`, `document 7%`, `graph 10%`), máximo de itens por canal e redistribuição do orçamento restante.
 - Teto global efetivo do adendo: `min(injection.dynamicTokens, rag.maxContextTokens)` com corte rígido no final de `buildDynamicBlock`.
+- **RAG-03 (estimativa de tokens):** `estimateTokens` em `memd/src/util.ts` é uma heurística aproximada (`Math.ceil(text.length / 4)`), não um limite rigoroso de tokens do tokenizer do modelo. Os orçamentos (`maxContextTokens`, cotas por canal) usam essa estimativa conservadora/levemente imprecisa; a contagem real de tokens de prompt/memória vem da telemetria quando disponível. Não há tokenizer próprio no Multi-RAG.
 - Metacognição/telemetria inicial (`rag/telemetry.ts`): `rag_channel_stats` registra chamadas, itens selecionados, tokens e último uso por projeto/canal; exposto em `GET /v1/stats` (`rag.channels`).
 
 ## Indexação incremental

@@ -150,22 +150,41 @@ async function main(): Promise<void> {
     const badID = bad.strategy.id;
     const plannerID = planner.strategy.id;
 
+    let benchRun = 0;
+    const applyMeasured = (strategyID: string, projectID: string, outcome: "completed" | "failed" | "blocked") => {
+      const sessionID = `ses_bench_strat_${++benchRun}`;
+      const plan = createPlan(store, {
+        projectID,
+        sessionID,
+        title: "Bench medido",
+        goal: "Execução medida para benchmark de estratégias",
+        steps: [{ title: "Etapa" }],
+      });
+      const step = plan.steps[0]!;
+      acquirePlanLease(store, projectID, plan.id, sessionID);
+      startPlanStep(store, projectID, plan.id, sessionID);
+      return applyStrategyOutcome(store, {
+        strategyID,
+        projectID,
+        planID: plan.id,
+        stepID: step.id,
+        outcome,
+        measured: true,
+      });
+    };
+
     // Good strategy: 4 successes + 1 failure across 5 projects -> auto-validated.
     for (let i = 0; i < 5; i++) {
-      applyStrategyOutcome(store, {
-        strategyID: goodID,
-        projectID: projects[i]!.id,
-        outcome: i < 4 ? "completed" : "failed",
-      });
+      applyMeasured(goodID, projects[i]!.id, i < 4 ? "completed" : "failed");
     }
     // Bad strategy: 1 success + 3 failures across 2 projects -> stays candidata and becomes weak.
-    applyStrategyOutcome(store, { strategyID: badID, projectID: projects[0]!.id, outcome: "completed" });
-    applyStrategyOutcome(store, { strategyID: badID, projectID: projects[0]!.id, outcome: "failed" });
-    applyStrategyOutcome(store, { strategyID: badID, projectID: projects[1]!.id, outcome: "failed" });
-    applyStrategyOutcome(store, { strategyID: badID, projectID: projects[1]!.id, outcome: "failed" });
+    applyMeasured(badID, projects[0]!.id, "completed");
+    applyMeasured(badID, projects[0]!.id, "failed");
+    applyMeasured(badID, projects[1]!.id, "failed");
+    applyMeasured(badID, projects[1]!.id, "failed");
     // Planner strategy: 2 successes across 2 projects -> validated, must not leak to builder.
-    applyStrategyOutcome(store, { strategyID: plannerID, projectID: projects[1]!.id, outcome: "completed" });
-    applyStrategyOutcome(store, { strategyID: plannerID, projectID: projects[2]!.id, outcome: "completed" });
+    applyMeasured(plannerID, projects[1]!.id, "completed");
+    applyMeasured(plannerID, projects[2]!.id, "completed");
 
     const goodRow = store.get<{ status: string; helpful: number; harmful: number; distinct_projects: number; confidence: number }>(
       "SELECT status, helpful, harmful, distinct_projects, confidence FROM agent_strategies WHERE id = ?",

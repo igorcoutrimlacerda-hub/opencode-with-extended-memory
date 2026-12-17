@@ -117,14 +117,37 @@ function setupArm(): Setup {
     ["autenticacao", "token", "testes"],
   );
 
-  applyStrategyOutcome(store, { strategyID: auth, projectID: training[0]!.id, outcome: "completed" });
-  applyStrategyOutcome(store, { strategyID: auth, projectID: training[1]!.id, outcome: "completed" });
-  applyStrategyOutcome(store, { strategyID: db, projectID: training[1]!.id, outcome: "completed" });
-  applyStrategyOutcome(store, { strategyID: db, projectID: training[2]!.id, outcome: "completed" });
-  applyStrategyOutcome(store, { strategyID: bad, projectID: training[0]!.id, outcome: "completed" });
-  applyStrategyOutcome(store, { strategyID: bad, projectID: training[0]!.id, outcome: "failed" });
-  applyStrategyOutcome(store, { strategyID: bad, projectID: training[1]!.id, outcome: "failed" });
-  applyStrategyOutcome(store, { strategyID: candidate, projectID: training[1]!.id, outcome: "completed" });
+  let benchRun = 0;
+  const applyMeasured = (strategyID: string, projectID: string, outcome: "completed" | "failed" | "blocked") => {
+    const sessionID = `ses_exp_bench_${++benchRun}`;
+    const plan = createPlan(store, {
+      projectID,
+      sessionID,
+      title: "Bench experiência",
+      goal: "Execução medida para benchmark de experiência",
+      steps: [{ title: "Etapa" }],
+    });
+    const step = plan.steps[0]!;
+    acquirePlanLease(store, projectID, plan.id, sessionID);
+    startPlanStep(store, projectID, plan.id, sessionID);
+    return applyStrategyOutcome(store, {
+      strategyID,
+      projectID,
+      planID: plan.id,
+      stepID: step.id,
+      outcome,
+      measured: true,
+    });
+  };
+
+  applyMeasured(auth, training[0]!.id, "completed");
+  applyMeasured(auth, training[1]!.id, "completed");
+  applyMeasured(db, training[1]!.id, "completed");
+  applyMeasured(db, training[2]!.id, "completed");
+  applyMeasured(bad, training[0]!.id, "completed");
+  applyMeasured(bad, training[0]!.id, "failed");
+  applyMeasured(bad, training[1]!.id, "failed");
+  applyMeasured(candidate, training[1]!.id, "completed");
 
   return { store, root, config, holdout, ids: { auth, db, bad, candidate } };
 }

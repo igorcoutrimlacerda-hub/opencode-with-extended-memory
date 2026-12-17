@@ -764,183 +764,213 @@ export function recordPlanResult(
   const status = input.status;
   if (status !== "completed" && status !== "failed" && status !== "blocked") throw new Error("status_invalido");
 
-  // Reenvio com chave: antes de qualquer verificação/mutação, devolve a resposta original
-  // ou sinaliza conflito. Sem chave o fluxo permanece idêntico ao anterior.
   const idemKey = String(input.idempotencyKey ?? input.resultID ?? "").trim();
   const payloadHash = idemKey ? planResultPayloadHash(input) : "";
-  if (idemKey) {
-    const applied = store.get<PlanResultApplicationRow>(
-      "SELECT * FROM plan_result_applications WHERE project_id = ? AND plan_id = ? AND step_id = ? AND idempotency_key = ?",
-      [projectID, planID, stepID, idemKey],
-    );
-    if (applied) {
-      if (applied.payload_hash !== payloadHash) throw new Error("resultado_conflitante");
-      let response: PlanNextResult;
-      try {
-        response = JSON.parse(applied.response_json) as PlanNextResult;
-      } catch {
-        response = nextPlanStep(store, projectID, planID) ?? ({} as PlanNextResult);
-      }
-      return { ...response, idempotent: true };
-    }
-    // Mesma tentativa já finalizada por outra chave com payload divergente: conflito explícito.
-    const latestAttempt = store.get<{ id: string }>(
-      "SELECT id FROM plan_step_attempts WHERE project_id = ? AND plan_id = ? AND step_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1",
-      [projectID, planID, stepID],
-    );
-    if (latestAttempt) {
-      const conflicting = store.get<{ id: string }>(
-        "SELECT id FROM plan_result_applications WHERE attempt_id = ? AND payload_hash <> ? LIMIT 1",
-        [latestAttempt.id, payloadHash],
-      );
-      if (conflicting) throw new Error("resultado_conflitante");
-    }
-  }
 
-  if (input.sessionID) {
-    const conflict = planLeaseConflict(store, projectID, planID, input.sessionID);
-    if (conflict) throw new Error("plano_em_uso_por_outra_sessao");
-    const latestAttempt = store.get<{ session_id: string | null }>(
-      "SELECT session_id FROM plan_step_attempts WHERE project_id = ? AND plan_id = ? AND step_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1",
-      [projectID, planID, stepID],
-    );
-    if (latestAttempt?.session_id && latestAttempt.session_id !== input.sessionID) {
-      throw new Error("tentativa_pertence_a_outra_sessao");
+  const replayResponse = (applied: PlanResultApplicationRow): PlanNextResult => {
+    if (applied.payload_hash !== payloadHash) throw new Error("resultado_conflitante");
+    let response: PlanNextResult;
+    try {
+      response = JSON.parse(applied.response_json) as PlanNextResult;
+    } catch {
+      response = nextPlanStep(store, projectID, planID) ?? ({} as PlanNextResult);
     }
-  }
-  const evidenceList = Array.isArray(input.evidence) ? input.evidence : input.evidence ? [input.evidence] : [];
-  let verifiedBy: string[] = [];
-  let criteriaResults: unknown[] = [];
-  if (status === "completed") {
-    if (step.doneWhen.length > 0) {
-      const verification = verifyStepAcceptance(store, projectID, stepID, {
-        tests: input.tests,
-        evidence: input.evidence,
-        evidenceSlotIds: input.evidenceSlotIds,
-        commitSha: input.commitSha,
-        manualConfirmations: input.manualConfirmations,
-      });
-      criteriaResults = verification.results;
-      if (!verification.ok) {
-        throw new Error(`criterios_de_aceite_nao_atendidos:${verification.missing.join(",")}`);
-      }
-      verifiedBy = verification.verifiedBy;
-    } else {
-      const verification = verifyPlanCompletionEvidence(store, projectID, stepID, {
-        tests: input.tests,
-        evidence: input.evidence,
-        evidenceSlotIds: input.evidenceSlotIds,
-        commitSha: input.commitSha,
-      });
-      if (!verification.ok) throw new Error(verification.error);
-      verifiedBy = verification.verifiedBy;
-    }
-  }
-  const result = {
-    status,
-    verifiedBy,
-    criteria: criteriaResults,
-    summary: redactText(input.summary, 2000),
-    filesChanged: normalizeIDs(input.filesChanged, 80),
-    commands: Array.isArray(input.commands) ? input.commands.filter((cmd): cmd is string => typeof cmd === "string").map((cmd) => cmd.slice(0, 500)).slice(0, 40) : [],
-    tests: input.tests ? { command: redactText(input.tests.command, 500), passed: input.tests.passed === true, output: redactText(input.tests.output, 2000) } : null,
-    evidence: evidenceList.slice(0, 20).map((item) => redactText(item, 1000)),
-    evidenceSlotIds: normalizeIDs(input.evidenceSlotIds, 40),
-    commitSha: typeof input.commitSha === "string" && input.commitSha.trim() ? input.commitSha.trim().slice(0, 80) : null,
-    blockers: Array.isArray(input.blockers) ? input.blockers.filter((b): b is string => typeof b === "string").map((b) => redactText(b, 500)).slice(0, 20) : [],
-    memorySuggestions: Array.isArray(input.memorySuggestions) ? input.memorySuggestions.filter((b): b is string => typeof b === "string").map((b) => redactText(b, 500)).slice(0, 20) : [],
+    return { ...response, idempotent: true };
   };
-  const mappedStatus = status === "completed" ? "concluida" : status === "blocked" ? "bloqueada" : "pendente";
-  updatePlanStep(store, projectID, planID, stepID, {
-    status: mappedStatus,
-    files: [...new Set([...step.files, ...(input.filesChanged ?? [])])],
-    slotIDs: [...new Set([...step.slotIDs, ...(input.evidenceSlotIds ?? [])])],
-    commitSha: input.commitSha ?? step.commitSha,
-  });
-  const ts = now();
-  store.run("UPDATE plan_steps SET result_json = ?, updated_at = ? WHERE id = ? AND plan_id = ?", [
-    JSON.stringify(result),
-    ts,
-    stepID,
-    planID,
-  ]);
-  recordLedgerEvent(store, {
-    projectID,
-    sessionID: input.sessionID ?? plan.sessionID,
-    kind: "plan.step.result",
-    entityType: "plan",
-    entityID: planID,
-    payload: { planID, stepID, status, summary: result.summary, evidenceSlotIds: result.evidenceSlotIds, verifiedBy },
-  });
-  if (status === "completed") {
-    const remaining =
-      store.get<{ n: number }>("SELECT COUNT(*) AS n FROM plan_steps WHERE plan_id = ? AND status != 'concluida'", [planID])?.n ?? 0;
-    if (remaining === 0) {
-      store.run("UPDATE plans SET status = 'concluido', current_step_id = NULL, updated_at = ? WHERE id = ? AND project_id = ?", [
+
+  try {
+    // COR-01: pré-checagem, validações, mutações de etapa/plano, evento de ledger, outcome,
+    // atribuição e reserva da chave (INSERT) acontecem em uma única transação. Qualquer falha
+    // faz rollback completo, sem estado parcial.
+    return store.tx(() => {
+      // Reenvio com chave: antes de qualquer verificação/mutação, devolve a resposta original
+      // ou sinaliza conflito. Sem chave o fluxo permanece idêntico ao anterior.
+      if (idemKey) {
+        const applied = store.get<PlanResultApplicationRow>(
+          "SELECT * FROM plan_result_applications WHERE project_id = ? AND plan_id = ? AND step_id = ? AND idempotency_key = ?",
+          [projectID, planID, stepID, idemKey],
+        );
+        if (applied) return replayResponse(applied);
+        // Mesma tentativa já finalizada por outra chave com payload divergente: conflito explícito.
+        const latestAttempt = store.get<{ id: string }>(
+          "SELECT id FROM plan_step_attempts WHERE project_id = ? AND plan_id = ? AND step_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1",
+          [projectID, planID, stepID],
+        );
+        if (latestAttempt) {
+          const conflicting = store.get<{ id: string }>(
+            "SELECT id FROM plan_result_applications WHERE attempt_id = ? AND payload_hash <> ? LIMIT 1",
+            [latestAttempt.id, payloadHash],
+          );
+          if (conflicting) throw new Error("resultado_conflitante");
+        }
+      }
+
+      if (input.sessionID) {
+        const conflict = planLeaseConflict(store, projectID, planID, input.sessionID);
+        if (conflict) throw new Error("plano_em_uso_por_outra_sessao");
+        const latestAttempt = store.get<{ session_id: string | null }>(
+          "SELECT session_id FROM plan_step_attempts WHERE project_id = ? AND plan_id = ? AND step_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1",
+          [projectID, planID, stepID],
+        );
+        if (latestAttempt?.session_id && latestAttempt.session_id !== input.sessionID) {
+          throw new Error("tentativa_pertence_a_outra_sessao");
+        }
+      }
+      const evidenceList = Array.isArray(input.evidence) ? input.evidence : input.evidence ? [input.evidence] : [];
+      let verifiedBy: string[] = [];
+      let criteriaResults: unknown[] = [];
+      if (status === "completed") {
+        if (step.doneWhen.length > 0) {
+          const verification = verifyStepAcceptance(store, projectID, stepID, {
+            tests: input.tests,
+            evidence: input.evidence,
+            evidenceSlotIds: input.evidenceSlotIds,
+            commitSha: input.commitSha,
+            manualConfirmations: input.manualConfirmations,
+          });
+          criteriaResults = verification.results;
+          if (!verification.ok) {
+            throw new Error(`criterios_de_aceite_nao_atendidos:${verification.missing.join(",")}`);
+          }
+          verifiedBy = verification.verifiedBy;
+        } else {
+          const verification = verifyPlanCompletionEvidence(store, projectID, stepID, {
+            tests: input.tests,
+            evidence: input.evidence,
+            evidenceSlotIds: input.evidenceSlotIds,
+            commitSha: input.commitSha,
+          });
+          if (!verification.ok) throw new Error(verification.error);
+          verifiedBy = verification.verifiedBy;
+        }
+      }
+      const result = {
+        status,
+        verifiedBy,
+        criteria: criteriaResults,
+        summary: redactText(input.summary, 2000),
+        filesChanged: normalizeIDs(input.filesChanged, 80),
+        commands: Array.isArray(input.commands) ? input.commands.filter((cmd): cmd is string => typeof cmd === "string").map((cmd) => cmd.slice(0, 500)).slice(0, 40) : [],
+        tests: input.tests ? { command: redactText(input.tests.command, 500), passed: input.tests.passed === true, output: redactText(input.tests.output, 2000) } : null,
+        evidence: evidenceList.slice(0, 20).map((item) => redactText(item, 1000)),
+        evidenceSlotIds: normalizeIDs(input.evidenceSlotIds, 40),
+        commitSha: typeof input.commitSha === "string" && input.commitSha.trim() ? input.commitSha.trim().slice(0, 80) : null,
+        blockers: Array.isArray(input.blockers) ? input.blockers.filter((b): b is string => typeof b === "string").map((b) => redactText(b, 500)).slice(0, 20) : [],
+        memorySuggestions: Array.isArray(input.memorySuggestions) ? input.memorySuggestions.filter((b): b is string => typeof b === "string").map((b) => redactText(b, 500)).slice(0, 20) : [],
+      };
+      const mappedStatus = status === "completed" ? "concluida" : status === "blocked" ? "bloqueada" : "pendente";
+      updatePlanStep(store, projectID, planID, stepID, {
+        status: mappedStatus,
+        files: [...new Set([...step.files, ...(input.filesChanged ?? [])])],
+        slotIDs: [...new Set([...step.slotIDs, ...(input.evidenceSlotIds ?? [])])],
+        commitSha: input.commitSha ?? step.commitSha,
+      });
+      const ts = now();
+      store.run("UPDATE plan_steps SET result_json = ?, updated_at = ? WHERE id = ? AND plan_id = ?", [
+        JSON.stringify(result),
         ts,
+        stepID,
         planID,
-        projectID,
       ]);
       recordLedgerEvent(store, {
         projectID,
         sessionID: input.sessionID ?? plan.sessionID,
-        kind: "plan.completed",
+        kind: "plan.step.result",
         entityType: "plan",
         entityID: planID,
-        payload: { planID, steps: plan.steps.length },
+        payload: { planID, stepID, status, summary: result.summary, evidenceSlotIds: result.evidenceSlotIds, verifiedBy },
       });
-    }
-  }
-  recordRunOutcome(store, projectID, planID, stepID, {
-    sessionID: input.sessionID ?? null,
-    outcome: status,
-    summary: result.summary,
-    result,
-  });
-  try {
-    attributeStepOutcome(store, {
-      projectID,
-      planID,
-      stepID,
-      outcome: status,
-      sessionID: input.sessionID ?? plan.sessionID ?? null,
-      strategyIDs: Array.isArray(input.appliedStrategyIDs) ? input.appliedStrategyIDs : [],
-      dedupeKey: idemKey || undefined,
+      if (status === "completed") {
+        const remaining =
+          store.get<{ n: number }>("SELECT COUNT(*) AS n FROM plan_steps WHERE plan_id = ? AND status != 'concluida'", [planID])?.n ?? 0;
+        if (remaining === 0) {
+          store.run("UPDATE plans SET status = 'concluido', current_step_id = NULL, updated_at = ? WHERE id = ? AND project_id = ?", [
+            ts,
+            planID,
+            projectID,
+          ]);
+          recordLedgerEvent(store, {
+            projectID,
+            sessionID: input.sessionID ?? plan.sessionID,
+            kind: "plan.completed",
+            entityType: "plan",
+            entityID: planID,
+            payload: { planID, steps: plan.steps.length },
+          });
+        }
+      }
+      recordRunOutcome(store, projectID, planID, stepID, {
+        sessionID: input.sessionID ?? null,
+        outcome: status,
+        summary: result.summary,
+        result,
+      });
+      try {
+        const finalizedAttempt = store.get<{ id: string }>(
+          "SELECT id FROM plan_step_attempts WHERE project_id = ? AND plan_id = ? AND step_id = ? ORDER BY rowid DESC LIMIT 1",
+          [projectID, planID, stepID],
+        );
+        const attributionAttemptID = finalizedAttempt?.id ?? "";
+        attributeStepOutcome(store, {
+          projectID,
+          planID,
+          stepID,
+          attemptID: attributionAttemptID || null,
+          outcome: status,
+          sessionID: input.sessionID ?? plan.sessionID ?? null,
+          strategyIDs: Array.isArray(input.appliedStrategyIDs) ? input.appliedStrategyIDs : [],
+          dedupeKey: idemKey || `${planID}:${stepID}:${attributionAttemptID}:${status}`,
+        });
+      } catch {
+        // atribuição é evidência de correlação complementar; não deve impedir o registro do resultado
+      }
+      const next = nextPlanStep(store, projectID, planID);
+      if (idemKey) {
+        // Identifica a tentativa recém-finalizada para detectar reenvio divergente na mesma tentativa.
+        const finalizedAttempt = store.get<{ id: string }>(
+          "SELECT id FROM plan_step_attempts WHERE project_id = ? AND plan_id = ? AND step_id = ? AND status IN ('completed','failed','blocked') ORDER BY finished_at DESC, rowid DESC LIMIT 1",
+          [projectID, planID, stepID],
+        );
+        store.run(
+          `INSERT INTO plan_result_applications(
+             id, project_id, plan_id, step_id, idempotency_key, payload_hash, status, summary_hash,
+             attempt_id, session_id, result_json, response_json, created_at
+           ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            randomId("pra"),
+            projectID,
+            planID,
+            stepID,
+            idemKey,
+            payloadHash,
+            status,
+            sha256(result.summary ?? ""),
+            finalizedAttempt?.id ?? null,
+            input.sessionID ?? plan.sessionID ?? null,
+            JSON.stringify(result),
+            JSON.stringify(next ?? {}),
+            now(),
+          ],
+        );
+      }
+      maybeScheduleSnapshotRefresh(store, projectID);
+      return next;
     });
-  } catch {
-    // atribuição é evidência de correlação complementar; não deve impedir o registro do resultado
+  } catch (error) {
+    // Corrida/conflito UNIQUE: rollback já ocorreu; relê a aplicação vencedora e responde
+    // replay idempotente (hash igual) ou conflito explícito (hash divergente).
+    const message = error instanceof Error ? error.message : String(error);
+    const code = (error as { code?: string } | null)?.code ?? "";
+    const uniqueConflict = /plan_result_applications/i.test(message) || /UNIQUE constraint failed/i.test(message) || /SQLITE_CONSTRAINT/i.test(code);
+    if (idemKey && uniqueConflict) {
+      const applied = store.get<PlanResultApplicationRow>(
+        "SELECT * FROM plan_result_applications WHERE project_id = ? AND plan_id = ? AND step_id = ? AND idempotency_key = ?",
+        [projectID, planID, stepID, idemKey],
+      );
+      if (applied) return replayResponse(applied);
+    }
+    throw error;
   }
-  const next = nextPlanStep(store, projectID, planID);
-  if (idemKey) {
-    // Identifica a tentativa recém-finalizada para detectar reenvio divergente na mesma tentativa.
-    const finalizedAttempt = store.get<{ id: string }>(
-      "SELECT id FROM plan_step_attempts WHERE project_id = ? AND plan_id = ? AND step_id = ? AND status IN ('completed','failed','blocked') ORDER BY finished_at DESC, rowid DESC LIMIT 1",
-      [projectID, planID, stepID],
-    );
-    store.run(
-      `INSERT INTO plan_result_applications(
-         id, project_id, plan_id, step_id, idempotency_key, payload_hash, status, summary_hash,
-         attempt_id, session_id, result_json, response_json, created_at
-       ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        randomId("pra"),
-        projectID,
-        planID,
-        stepID,
-        idemKey,
-        payloadHash,
-        status,
-        sha256(result.summary ?? ""),
-        finalizedAttempt?.id ?? null,
-        input.sessionID ?? plan.sessionID ?? null,
-        JSON.stringify(result),
-        JSON.stringify(next ?? {}),
-        now(),
-      ],
-    );
-  }
-  maybeScheduleSnapshotRefresh(store, projectID);
-  return next;
 }
 
 export function renderPlanMarkdown(plan: PlanView): string {
@@ -1101,9 +1131,18 @@ export function renderPlanInjection(plan: PlanView, maxChars?: number): string {
   return compactText.length > maxChars ? `${compactText.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…` : compactText;
 }
 
-export function restorePlanSnapshot(store: Store, projectID: string, snapshot: Record<string, unknown>): PlanView | undefined {
+export function restorePlanSnapshot(
+  store: Store,
+  projectID: string,
+  snapshot: Record<string, unknown>,
+  expectedPlanID?: string,
+): PlanView | undefined {
   const planID = typeof snapshot.planId === "string" ? snapshot.planId : "";
   if (!planID) return undefined;
+  // COR-09: valida entityID (quando informado pelo chamador) e impede sobrescrita cross-project.
+  if (expectedPlanID !== undefined && planID !== expectedPlanID) return undefined;
+  const existingPlan = store.get<{ project_id: string }>("SELECT project_id FROM plans WHERE id = ?", [planID]);
+  if (existingPlan && existingPlan.project_id !== projectID) return undefined;
   const ts = now();
   const pointers = (snapshot.pointers && typeof snapshot.pointers === "object" ? snapshot.pointers : {}) as Record<string, unknown>;
   const map = (snapshot.map && typeof snapshot.map === "object" ? snapshot.map : {}) as Record<string, unknown>;

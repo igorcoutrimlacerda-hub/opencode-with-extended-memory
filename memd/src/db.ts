@@ -1048,6 +1048,25 @@ export class Store {
     this.db.exec("PRAGMA foreign_keys = ON;");
     if (full !== ":memory:") this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec(SCHEMA);
+    // Índice único aditivo para idempotência de resultados de plano em bancos legados.
+    // Bancos antigos com linhas duplicadas não devem impedir a abertura; a checagem em
+    // runtime (pré-consulta + tratamento de conflito) continua valendo nesses casos.
+    try {
+      this.db.exec(
+        "CREATE UNIQUE INDEX IF NOT EXISTS plan_result_applications_unique ON plan_result_applications(project_id, plan_id, step_id, idempotency_key)",
+      );
+    } catch {
+      // DB legado com duplicatas: mantém abertura e deixa a deduplicação para o runtime.
+    }
+    // LEARN-01: idempotência de resultados estratégicos por tentativa/resultado.
+    // Bancos legados com duplicatas não impedem a abertura; o runtime deduplica na leitura.
+    try {
+      this.db.exec(
+        "CREATE UNIQUE INDEX IF NOT EXISTS strategy_applications_unique ON strategy_applications(strategy_id, project_id, plan_id, step_id, attempt_id, outcome)",
+      );
+    } catch {
+      // DB legado com duplicatas: mantém abertura e deixa a deduplicação para o runtime.
+    }
     this.ensureColumn("notes", "authority", "TEXT NOT NULL DEFAULT 'desconhecida'");
     this.ensureColumn("notes", "validation", "TEXT NOT NULL DEFAULT 'suportada'");
     this.ensureColumn("notes", "valid_until", "INTEGER");

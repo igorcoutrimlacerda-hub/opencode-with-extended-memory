@@ -8,8 +8,11 @@ function shorten(text: string, max = 160): string {
 }
 
 function linkedNoteLine(store: RagContext["store"], note: NoteRow): string {
-  const prefix = note.status === "hipotese" ? `[hipótese|${note.type}] ` : `[${note.type}] `;
-  return `- ${prefix}${shorten(note.statement)}`;
+  // SEC-06: tool-origin notes render as hypotheses requiring revalidation.
+  const toolOrigin = note.evidence_type === "ferramenta";
+  const prefix = note.status === "hipotese" || toolOrigin ? `[hipótese|${note.type}] ` : `[${note.type}] `;
+  const flag = toolOrigin ? " [revalidar: origem ferramenta]" : "";
+  return `- ${prefix}${shorten(note.statement)}${flag}`;
 }
 
 export interface ActivePlanSection {

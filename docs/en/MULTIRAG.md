@@ -51,6 +51,7 @@ Each channel returns `RetrievedItem` (`rag/types.ts`) with entity, compact text,
 - `ral/fusion.ts`: RRF (`1/(rrfK + rank)`), deduplication by `entityType:entityID` and deterministic rerank (status confirmed/hypothesis, authority user/observed/model, validation, stale).
 - `rag/budget.ts`: initial quotas (`planning 14%`, `procedural 7%`, `semantic 25%`, `episodic 16%`, `temporal 6%`, `code 15%`, `document 7%`, `graph 10%`), max items per channel and redistribution of the remaining budget.
 - Effective global cap of the addendum: `min(injection.dynamicTokens, rag.maxContextTokens)` with a hard cut at the end of `buildDynamicBlock`.
+- **RAG-03 (token estimate):** `estimateTokens` in `memd/src/util.ts` is an approximate heuristic (`Math.ceil(text.length / 4)`), not a strict tokenizer limit. Budgets (`maxContextTokens`, per-channel quotas) use this conservative/approximate estimate; real prompt/memory token counts come from telemetry when available. Multi-RAG does not ship its own tokenizer.
 - Initial metacognition/telemetry (`rag/telemetry.ts`): `rag_channel_stats` records calls, selected items, tokens and last use per project/channel; exposed in `GET /v1/stats` (`rag.channels`).
 
 ## Incremental indexing

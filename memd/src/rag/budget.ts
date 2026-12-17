@@ -27,13 +27,16 @@ export function selectWithinBudget(fused: RetrievedItem[], config: Config): Budg
   let used = 0;
   const add = (item: RetrievedItem): boolean => {
     const key = `${item.entityType}:${item.entityID}`;
+    // RAG-01: valida todos os limites antes de mutar seen/used/selectedByChannel;
+    // item rejeitado nunca consome orçamento nem ocupa vaga do canal.
     if (seen.has(key)) return false;
+    const existing = selectedByChannel[item.channel];
+    const list = existing ?? [];
+    if (list.length >= maxPerChannel) return false;
     const cost = itemTokens(item);
     if (used + cost > maxTokens) return false;
     seen.add(key);
     used += cost;
-    const list = selectedByChannel[item.channel] ?? [];
-    if (list.length >= maxPerChannel) return false;
     list.push(item);
     selectedByChannel[item.channel] = list;
     return true;
