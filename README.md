@@ -1,4 +1,6 @@
-# Memória Estendida para Agentes de Vibe Coding — v0.3
+# OPENCODE WITH EXTENDED MEMORY — v0.3
+
+*Memória Estendida para Agentes de Vibe Coding*
 
 Implementação da arquitetura **Memória Estendida v0.3** para o OpenCode: um plugin fino (`plugin/`) e um serviço local de memória (`memd/`) em SQLite + FTS5, com injeção determinística, proveniência verificável, consolidação em segundo plano e benchmark com portões.
 
