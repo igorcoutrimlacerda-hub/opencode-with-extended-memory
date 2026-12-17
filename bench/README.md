@@ -1,5 +1,7 @@
 # Benchmark — Memória Estendida v0.3
 
+> **Idioma:** [Português](README.md) | [English](README.en.md)
+
 ```bash
 CLI="$HOME/Library/Application Support/ai.opencode.desktop/cli/2.5.1-arm64/opencode-cli"
 BUN_BE_BUN=1 "$CLI" bench/run.ts          # relatório legível; código de saída 1 se algum portão falhar

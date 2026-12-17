@@ -1,5 +1,7 @@
 # ADR — Decisões de arquitetura da Memória Estendida v0.3
 
+> **Idioma:** [Português](ADR.md) | [English](en/ADR.md)
+
 Status: aceito e implementado. Contexto: arquitetura v0.3 ("Memória Estendida para Agentes de Vibe Coding"), monousuário, local, OpenCode 2.5.x.
 
 ## ADR-01 — Daemon separado `memd` em vez de memória no processo do plugin

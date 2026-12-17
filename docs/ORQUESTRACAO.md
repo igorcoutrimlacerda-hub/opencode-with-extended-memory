@@ -1,5 +1,7 @@
 # Orquestração determinística (P1)
 
+> **Idioma:** [Português](ORQUESTRACAO.md) | [English](en/ORQUESTRACAO.md)
+
 Extensão do ciclo do Software Engineer com estado persistido, lease por sessão e verificação independente de evidências.
 
 ## 1. Máquina de estados persistida

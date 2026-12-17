@@ -2,6 +2,8 @@
 
 # Sistema Avançado de Memória Persistente — Memória Estendida v0.3
 
+> **Idioma:** [Português](SISTEMA.md) | [English](en/SISTEMA.md)
+
 > Documento de referência completo da implementação contida neste repositório.
 > Versão do sistema: **0.3.0** · Escopo: local, monousuário, OpenCode 2.5.x, com provedor auxiliar OpenCode ou API DeepSeek.
 > Documentos complementares: [README](../README.md) (visão geral e uso), [OPERATIONS](OPERATIONS.md) (operação diária), [ADR](ADR.md) (decisões de arquitetura) e [Benchmark](SISTEMA.md#28-benchmark-e-testes).

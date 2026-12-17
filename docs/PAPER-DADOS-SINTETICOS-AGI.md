@@ -1,5 +1,7 @@
 # O poder dos dados sintéticos para uma AGI operacional baseada em poucos dados reais
 
+> **Idioma:** [Português](PAPER-DADOS-SINTETICOS-AGI.md) | [English](en/PAPER-DADOS-SINTETICOS-AGI.md)
+
 **Documento ensaístico-técnico — versão 1.0**
 
 ## Resumo

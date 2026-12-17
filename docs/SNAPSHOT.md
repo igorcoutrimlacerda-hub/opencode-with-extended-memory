@@ -1,5 +1,7 @@
 # Project Snapshot Engine (PSE) — Fase 1
 
+> **Idioma:** [Português](SNAPSHOT.md) | [English](en/SNAPSHOT.md)
+
 O snapshot é uma **fotografia determinística e derivada** do estado atual do projeto. Ele não é fonte de verdade concorrente: SQLite/ledger continuam sendo a base; o snapshot agrega resumo, saúde, progresso e ponteiros.
 
 ## O que a Fase 1 entrega

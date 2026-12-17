@@ -1,5 +1,7 @@
 # AFM — Especificação Formal da Máquina de Estados
 
+> **Idioma:** [Português](ATENCAO-FSM.md) | [English](en/ATENCAO-FSM.md)
+
 Especificação de referência da máquina de estados do Attention & Focus Manager
 (`memd/src/core/attention.ts`). Descreve o comportamento **atual** do código:
 transições, guardas, efeitos e erros, além da política de decisão que ocorre

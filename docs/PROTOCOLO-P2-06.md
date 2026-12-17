@@ -1,5 +1,7 @@
 # Protocolo P2-06 — Isolar o efeito de cada componente (grupos A–E)
 
+> **Idioma:** [Português](PROTOCOLO-P2-06.md) | [English](en/PROTOCOLO-P2-06.md)
+
 **Status:** pré-registro proposto — congelar antes do primeiro ensaio.
 **Harness:** `bench/p2-06-opencode.ts` (dry-run por padrão; `--live` só com autorização e orçamento explícitos).
 

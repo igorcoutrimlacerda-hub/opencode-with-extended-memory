@@ -1,5 +1,7 @@
 # Formato do plano versionado (`plan.md` + `steps.json`)
 
+> **Idioma:** [Português](PLANO.md) | [English](en/PLANO.md)
+
 Cada plano do projeto vive no SQLite (`plans` + `plan_steps`) e é espelhado pelo `memd` em um repositório git **local e separado por projeto**: `~/.memd/repos/<projectID>/`. O SQLite é a fonte operacional (injeção, busca, edição); o git é o histórico imutável/auditável.
 
 ## Onde ficam os arquivos

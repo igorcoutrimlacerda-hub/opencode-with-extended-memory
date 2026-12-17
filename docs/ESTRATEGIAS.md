@@ -1,5 +1,7 @@
 # Estratégias de engenharia validadas por experiência
 
+> **Idioma:** [Português](ESTRATEGIAS.md) | [English](en/ESTRATEGIAS.md)
+
 Camada de aprendizado que transforma experiências acumuladas em recomendações de estratégia com evidência entre projetos — sem alterar identidade canônica, permissões ou pesos do modelo.
 
 ## Modelo de dados

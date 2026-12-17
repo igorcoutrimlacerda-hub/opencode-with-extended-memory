@@ -1,5 +1,7 @@
 # Multi-RAG — Arquitetura de recuperação especializada
 
+> **Idioma:** [Português](MULTIRAG.md) | [English](en/MULTIRAG.md)
+
 Complemento ao [SISTEMA.md](SISTEMA.md). O Multi-RAG fica entre o reflexo/consulta e a injeção no prompt, dentro do próprio `memd`, mantendo SQLite, plugin e ledger Git existentes.
 
 ## Fluxo

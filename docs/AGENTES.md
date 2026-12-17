@@ -1,5 +1,7 @@
 # Agentes — Software Engineer, Planner e Builder
 
+> **Idioma:** [Português](AGENTES.md) | [English](en/AGENTES.md)
+
 Arquitetura de orquestração sobre o OpenCode 2.5.x (formato de agentes V2):
 
 ```text

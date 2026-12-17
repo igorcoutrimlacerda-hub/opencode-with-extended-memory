@@ -1,5 +1,7 @@
 # CAAA — Canonical Adaptive Agent Architecture
 
+> **Idioma:** [Português](CAAA.md) | [English](en/CAAA.md)
+
 Extensão da Memória Estendida para separar identidade, aprendizado e foco operacional dos agentes.
 
 | Camada | Pergunta | Fonte atual | Mutabilidade |

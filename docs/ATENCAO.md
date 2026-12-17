@@ -1,5 +1,7 @@
 # Attention & Focus Manager (AFM)
 
+> **Idioma:** [Português](ATENCAO.md) | [English](en/ATENCAO.md)
+
 Módulo determinístico do `memd` (`memd/src/core/attention.ts`) que decide **o que merece atenção agora**, protege o foco em execução e preserva tarefas suspensas. Subordinado às permissões e à identidade canônica: atenção/foco só mudam prioridade, nunca autorizações.
 
 ## Máquina de 7 estados

@@ -1,5 +1,7 @@
 # Rede neural de atenção e foco (fator neural do AFM)
 
+> **Idioma:** [Português](ATENCAO-NEURAL.md) | [English](en/ATENCAO-NEURAL.md)
+
 Documento de referência sobre o **fator neural** do Attention & Focus Manager (AFM) do `memd`: contrato do modelo, fórmula de decisão, RL residual por projeto, como o fator chega (ou não) aos prompts dinâmicos, governança de promoção e limites. Este documento descreve o **código atual** e separa explicitamente o que está implementado do que é proposta/futuro.
 
 ## 1. Resumo e status atual

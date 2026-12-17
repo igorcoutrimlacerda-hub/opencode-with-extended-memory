@@ -1,5 +1,7 @@
 # Continuidade multi-sessão
 
+> **Idioma:** [Português](CONTINUIDADE.md) | [English](en/CONTINUIDADE.md)
+
 Experimento determinístico em `bench/continuity.ts` para validar retomada após interrupção de sessão.
 
 ## Cenário

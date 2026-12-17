@@ -1,5 +1,7 @@
 # Segurança e fronteiras de confiança (P0)
 
+> **Idioma:** [Português](SEGURANCA.md) | [English](en/SEGURANCA.md)
+
 Controles implementados para impedir que memória, arquivos sincronizados ou agentes não autorizados ampliem privilégios.
 
 ## 1. Fronteira de escrita por ator

@@ -1,5 +1,7 @@
 # Operação — Memória Estendida v0.3
 
+> **Idioma:** [Português](OPERATIONS.md) | [English](en/OPERATIONS.md)
+
 ## Arquivos e locais
 
 | Caminho | Papel |

@@ -1,5 +1,7 @@
 # Metacognição determinística
 
+> **Idioma:** [Português](METACOGNICAO.md) | [English](en/METACOGNICAO.md)
+
 Camada de avaliação do **processo de trabalho**, derivada exclusivamente de dados verificáveis do SQLite — sem chamadas a LLM e sem alterar identidade canônica, permissões ou promover especializações automaticamente.
 
 ## O que mede (`memd/src/metacognition.ts`)
