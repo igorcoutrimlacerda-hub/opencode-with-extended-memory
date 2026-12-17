@@ -2,6 +2,8 @@
 
 *Memória Estendida para Agentes de Vibe Coding*
 
+**O mesmo OpenCode, com memória estendida.** Este repositório não é um fork nem um cliente diferente do OpenCode: é o OpenCode que você já usa, acrescido do plugin `plugin/` e do serviço local `memd/` (SQLite + FTS5), que adicionam memória persistente entre sessões sem substituir o OpenCode. O plugin se registra em `~/.config/opencode` e o `memd` roda localmente em `127.0.0.1:7099`.
+
 Implementação da arquitetura **Memória Estendida v0.3** para o OpenCode: um plugin fino (`plugin/`) e um serviço local de memória (`memd/`) em SQLite + FTS5, com injeção determinística, proveniência verificável, consolidação em segundo plano e benchmark com portões.
 
 O sistema é **local, monousuário e sem dependência obrigatória de LLM**: o extrator determinístico mantém preferências, decisões, restrições e comandos vivos mesmo quando o modelo auxiliar está indisponível. Quando disponível, o modelo auxiliar configurado (serviço local do OpenCode ou API DeepSeek — a instalação local atual usa `deepseek-flash`) propõe notas, tarefas e lições, mas toda proposta passa pelo verificador determinístico (a evidência precisa existir literalmente no turno registrado).
