@@ -58,10 +58,16 @@ export interface ToolPayload {
   metadata?: Record<string, unknown>;
 }
 
+interface CachedCapability {
+  token: string;
+  expiresAt: number;
+  sessionID: string;
+  projectID: string;
+}
+
 export class MemdClient {
-  private writerCapability?: string;
-  private writerSessionID?: string;
-  private writerExpiresAt = 0;
+  private capabilities = new Map<string, CachedCapability>();
+  private activeKey?: string;
 
   constructor(
     readonly baseUrl: string,
@@ -73,7 +79,76 @@ export class MemdClient {
     return readToken(this.tokenFile);
   }
 
-  /** Issues/refreshes an in-memory write capability for the canonical Software Engineer primary session only. */
+  private scopeKey(sessionID: string, projectID?: string): string {
+    return `${sessionID}::${projectID ?? ""}`;
+  }
+
+  private scopeFromBody(body?: unknown): { sessionID?: string; projectID?: string } {
+    if (!body || typeof body !== "object") return {};
+    const record = body as Record<string, unknown>;
+    const project =
+      record.project && typeof record.project === "object"
+        ? (record.project as Record<string, unknown>)
+        : undefined;
+    const projectID =
+      typeof project?.id === "string" && project.id.trim()
+        ? project.id.trim()
+        : typeof record.projectID === "string" && record.projectID.trim()
+          ? record.projectID.trim()
+          : undefined;
+    const sessionID =
+      typeof record.sessionID === "string" && record.sessionID.trim() ? record.sessionID.trim() : undefined;
+    return { sessionID, projectID };
+  }
+
+  private tokenFor(body?: unknown): string | undefined {
+    const { sessionID, projectID } = this.scopeFromBody(body);
+    const nowTs = Date.now();
+    if (sessionID) {
+      const cached = this.capabilities.get(this.scopeKey(sessionID, projectID));
+      return cached && cached.expiresAt > nowTs + 60_000 ? cached.token : undefined;
+    }
+    if (projectID) {
+      for (const cached of this.capabilities.values()) {
+        if (cached.projectID === projectID && cached.expiresAt > nowTs + 60_000) return cached.token;
+      }
+      return undefined;
+    }
+    if (!this.activeKey) return undefined;
+    const active = this.capabilities.get(this.activeKey);
+    return active && active.expiresAt > nowTs + 60_000 ? active.token : undefined;
+  }
+
+  private async issueCapability(input: {
+    sessionID: string;
+    projectID?: string;
+  }): Promise<string | undefined> {
+    try {
+      const result = await this.sendRaw<{ ok?: boolean; capability?: string; expiresAt?: number }>(
+        "/v1/capability/issue",
+        {
+          sessionID: input.sessionID,
+          agent: "software-engineer",
+          ...(input.projectID ? { projectID: input.projectID } : {}),
+        },
+        this.timeoutMs,
+      );
+      if (!result.capability) return undefined;
+      const key = this.scopeKey(input.sessionID, input.projectID);
+      this.capabilities.set(key, {
+        token: result.capability,
+        expiresAt: Number(result.expiresAt ?? 0),
+        sessionID: input.sessionID,
+        projectID: input.projectID ?? "",
+      });
+      this.activeKey = key;
+      return result.capability;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Issues/refreshes a write capability keyed by sessionID+projectID for the canonical Software Engineer primary session only. */
   async ensureWriterCapability(input: {
     sessionID: string;
     agent?: string;
@@ -81,41 +156,22 @@ export class MemdClient {
     parentID?: string;
   }): Promise<boolean> {
     if (input.parentID || input.agent !== "software-engineer") return false;
-    if (
-      this.writerCapability &&
-      this.writerSessionID === input.sessionID &&
-      this.writerExpiresAt > Date.now() + 60_000
-    ) {
-      return true;
-    }
-    try {
-      const result = await this.request<{ ok?: boolean; capability?: string; expiresAt?: number }>(
-        "/v1/capability/issue",
-        {
-          sessionID: input.sessionID,
-          agent: input.agent,
-          ...(input.projectID ? { projectID: input.projectID } : {}),
-          ...(input.parentID ? { parentID: input.parentID } : {}),
-        },
-      );
-      if (!result.capability) return false;
-      this.writerCapability = result.capability;
-      this.writerSessionID = input.sessionID;
-      this.writerExpiresAt = Number(result.expiresAt ?? 0);
-      return true;
-    } catch {
-      return false;
-    }
+    const key = this.scopeKey(input.sessionID, input.projectID);
+    const cached = this.capabilities.get(key);
+    if (cached && cached.expiresAt > Date.now() + 60_000) return true;
+    this.capabilities.delete(key);
+    const token = await this.issueCapability({ sessionID: input.sessionID, projectID: input.projectID });
+    return Boolean(token);
   }
 
-  async request<T>(path: string, body?: unknown, timeoutMs = this.timeoutMs): Promise<T> {
+  private async sendRaw<T>(path: string, body: unknown, timeoutMs: number, capability?: string): Promise<T> {
     let response: Response;
     const headers: Record<string, string> = {
       "content-type": "application/json",
       authorization: `Bearer ${this.token()}`,
     };
-    if (this.writerCapability) {
-      headers["x-memd-capability"] = this.writerCapability;
+    if (capability) {
+      headers["x-memd-capability"] = capability;
       headers["x-memd-agent"] = "software-engineer";
     }
     try {
@@ -133,6 +189,39 @@ export class MemdClient {
       throw new MemdError(text.slice(0, 300) || `http_${response.status}`, response.status);
     }
     return (await response.json()) as T;
+  }
+
+  async request<T>(path: string, body?: unknown, timeoutMs = this.timeoutMs): Promise<T> {
+    if (path === "/v1/capability/issue") return this.sendRaw<T>(path, body, timeoutMs);
+    const scope = this.scopeFromBody(body);
+    const capability = this.tokenFor(body);
+    try {
+      return await this.sendRaw<T>(path, body, timeoutMs, capability);
+    } catch (error) {
+      if (!(error instanceof MemdError) || (error.status !== 401 && error.status !== 403)) throw error;
+      if (!scope.sessionID || !scope.projectID) throw error;
+      const key = this.scopeKey(scope.sessionID, scope.projectID);
+      this.capabilities.delete(key);
+      if (this.activeKey === key) this.activeKey = undefined;
+      const reissued = await this.issueCapability({
+        sessionID: scope.sessionID,
+        projectID: scope.projectID,
+      });
+      if (!reissued) {
+        throw new MemdError(`memd_capability_reissue_failed: ${error.message}`, error.status);
+      }
+      try {
+        return await this.sendRaw<T>(path, body, timeoutMs, reissued);
+      } catch (retryError) {
+        if (retryError instanceof MemdError) {
+          throw new MemdError(
+            `memd_retry_falhou_apos_reemitir_capability: ${retryError.message}`,
+            retryError.status,
+          );
+        }
+        throw retryError;
+      }
+    }
   }
 
   health(timeoutMs = 500): Promise<{ ok: boolean }> {

@@ -88,9 +88,21 @@ export function getProject(store: Store, id: string): ProjectRow | undefined {
   return store.get<ProjectRow>("SELECT * FROM projects WHERE id = ?", [id]);
 }
 
+/** Rejeita sessão já existente vinculada a outro projeto (fronteira de sessão/projeto — SEC-03). */
+export function assertSessionProject(store: Store, sessionID: string | null | undefined, projectID: string): void {
+  if (!sessionID) return;
+  const row = store.get<{ project_id: string }>("SELECT project_id FROM sessions WHERE id = ?", [sessionID]);
+  if (row && row.project_id !== projectID) {
+    throw new Error("session_projeto_divergente");
+  }
+}
+
 export function ensureSession(store: Store, input: { sessionID: string; projectID: string; directory: string }): SessionRow {
   const existing = store.get<SessionRow>("SELECT * FROM sessions WHERE id = ?", [input.sessionID]);
   if (existing) {
+    if (existing.project_id !== input.projectID) {
+      throw new Error("session_projeto_divergente");
+    }
     if (!existing.workspace_id) {
       const ws = ensureWorkspace(store, input.projectID, existing.directory || input.directory);
       store.run("UPDATE sessions SET workspace_id = ? WHERE id = ?", [ws.id, existing.id]);

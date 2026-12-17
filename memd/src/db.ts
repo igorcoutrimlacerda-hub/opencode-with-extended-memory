@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { chmodSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { ensureDir, expandHome, now } from "./util.ts";
 
@@ -1009,7 +1010,31 @@ CREATE TABLE IF NOT EXISTS attention_rl_state (
   updates INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS capabilities (
+  token_hash TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  agent TEXT NOT NULL,
+  permissions_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS capabilities_expires ON capabilities(expires_at);
 `;
+
+/** Restringe permissões do arquivo SQLite (e sidecars WAL/SHM) a 0600, best-effort. */
+export function chmodDbFilesBestEffort(path: string): void {
+  if (!path || path === ":memory:") return;
+  for (const file of [path, `${path}-wal`, `${path}-shm`]) {
+    if (!existsSync(file)) continue;
+    try {
+      chmodSync(file, 0o600);
+    } catch {
+      // sistemas de arquivos sem suporte a chmod não devem quebrar o daemon
+    }
+  }
+}
 
 export class Store {
   readonly db: Database;
@@ -1062,6 +1087,7 @@ export class Store {
     this.ensureColumn("tool_evidence", "workspace_id", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("tool_evidence", "worktree_fingerprint", "TEXT NOT NULL DEFAULT ''");
     this.metaSet("schema_version", "1");
+    if (full !== ":memory:") chmodDbFilesBestEffort(full);
   }
 
   private ensureColumn(table: string, column: string, ddl: string): void {

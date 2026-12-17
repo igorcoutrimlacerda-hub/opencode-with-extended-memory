@@ -1,12 +1,12 @@
 import { createHash, randomBytes } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Database } from "bun:sqlite";
 import type { Config } from "../config.ts";
 import type { Store } from "../db.ts";
-import { projectRepoDir } from "../ledger.ts";
+import { assertInsideDir, projectRepoDir } from "../ledger.ts";
 import { ensureDir, expandHome, memdHome, now } from "../util.ts";
 
 export interface BackupOptions {
@@ -80,11 +80,18 @@ function sha256OfFile(path: string): string {
  * sem nunca escrever no banco ativo. Usa VACUUM INTO e, em fallback,
  * serialização do banco via bun:sqlite.
  */
+export function backupBaseDir(config: Config): string {
+  return resolve(expandHome(config.backupDir || join(memdHome(), "backups")));
+}
+
 export function backupDatabase(store: Store, config: Config, opts: BackupOptions = {}): BackupResult {
   const activeDb = resolve(expandHome(config.db));
-  const destinationDir = resolve(
-    expandHome(opts.destinationDir ?? join(memdHome(), "backups", dayStamp(new Date()))),
-  );
+  const baseDir = backupBaseDir(config);
+  const requestedDir = opts.destinationDir ?? join(baseDir, dayStamp(new Date()));
+  const destinationDir = assertInsideDir(baseDir, resolve(expandHome(requestedDir)), {
+    allowRoot: true,
+    code: "backup_destino_invalido",
+  });
   ensureDir(destinationDir);
 
   const ts = now();
@@ -106,6 +113,7 @@ export function backupDatabase(store: Store, config: Config, opts: BackupOptions
     const bytes = store.db.serialize();
     writeFileSync(backupPath, bytes, { mode: 0o600 });
   }
+  chmodSync(backupPath, 0o600);
 
   const bytes = statSync(backupPath).size;
   return {
@@ -154,6 +162,18 @@ export function verifyBackup(opts: {
     forgottenNotes: 0,
     ledgerCompatibility: { checked: false, ok: true, missingCommitShas: [], details: [] },
   };
+
+  try {
+    assertInsideDir(backupBaseDir(opts.config), backupPath, { code: "backup_caminho_invalido" });
+  } catch (err) {
+    return {
+      ok: false,
+      isolatedPath: "",
+      integrity: "not_checked",
+      checks: emptyChecks,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 
   if (backupPath === activeDb || backupPath === sourceDb) {
     return {

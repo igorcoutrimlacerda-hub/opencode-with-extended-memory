@@ -54,8 +54,14 @@ api() {
   url="$(run_bun -e 'try { const s = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); console.log(`http://${s.host || "127.0.0.1"}:${s.port || 7099}`) } catch { console.log("http://127.0.0.1:7099") }' "$SERVICE")"
   local capability=""
   if [ "$method" = "POST" ] && [ "$path" != "/v1/capability/issue" ]; then
+    local project=""
+    if [ -n "$body" ]; then
+      project="$(run_bun -e 'try { const j = JSON.parse(process.argv[1]); const p = (j && j.project && j.project.id) || (j && j.projectID) || ""; if (typeof p === "string") console.log(p); } catch {}' "$body")"
+    fi
+    local payload
+    payload="$(run_bun -e 'const [sessionID, projectID] = process.argv.slice(1); const o = { sessionID, agent: "software-engineer" }; if (projectID) o.projectID = projectID; console.log(JSON.stringify(o));' "memdctl" "$project")"
     local issued
-    issued="$(curl -sS -X POST -H "authorization: Bearer $token" -H 'content-type: application/json' -d '{"sessionID":"memdctl","agent":"software-engineer"}' "$url/v1/capability/issue")"
+    issued="$(curl -sS -X POST -H "authorization: Bearer $token" -H 'content-type: application/json' -d "$payload" "$url/v1/capability/issue")"
     capability="$(run_bun -e 'try { const j = JSON.parse(process.argv[1]); if (j.capability) console.log(j.capability); } catch {}' "$issued")"
   fi
   if [ -n "$capability" ]; then

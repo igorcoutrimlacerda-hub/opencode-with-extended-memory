@@ -21,6 +21,7 @@ function baseConfig(root: string) {
   config.snapshot = { ...config.snapshot, enabled: false, includeInInject: false };
   config.git = { ...config.git, enabled: true, repoDir: join(root, "repos") };
   config.tokenFile = join(root, "token");
+  config.backupDir = join(root, "backups");
   return config;
 }
 

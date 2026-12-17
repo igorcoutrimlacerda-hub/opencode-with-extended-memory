@@ -6,6 +6,7 @@ export interface Config {
   port: number;
   db: string;
   tokenFile: string;
+  backupDir: string;
   locale: "pt" | "en";
   llm: {
     enabled: boolean;
@@ -150,6 +151,7 @@ export function defaultConfig(): Config {
     port: 7099,
     db: join(home, "memoria.db"),
     tokenFile: join(home, "token"),
+    backupDir: join(home, "backups"),
     locale: "pt",
     llm: {
       enabled: true,

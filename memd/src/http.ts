@@ -1,10 +1,11 @@
+import { timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { Config } from "./config.ts";
 // Config is also used by projectRepoDirForResponse helper below.
 import type { NoteRow, ProjectRow, SessionRow, SlotRow, Store } from "./db.ts";
 import { ensureToken, estimateTokens, gitInfo, now, randomId, redact } from "./util.ts";
-import { auditSecurity, issueWriteCapability, verifyWriteCapability } from "./auth.ts";
-import { ensureProject, ensureSession, getProject } from "./core/projects.ts";
+import { auditSecurity, issueWriteCapability, verifyWriteCapability, type Permission } from "./auth.ts";
+import { assertSessionProject, ensureProject, ensureSession, getProject } from "./core/projects.ts";
 import { embedNotesSemantic, ensureQueryEmbedding } from "./core/embeddings.ts";
 import { describeDataDestinations } from "./core/privacy.ts";
 import { startTurn, endTurn, attention } from "./core/turn.ts";
@@ -95,13 +96,37 @@ function bad(res: ServerResponse, message: string): void {
   send(res, 400, { error: message });
 }
 
-async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-  const text = Buffer.concat(chunks).toString("utf8").trim();
-  if (!text) return {};
-  const parsed = JSON.parse(text) as unknown;
-  return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
+const PATH_VALIDATION_ERRORS = new Set([
+  "caminho_fora_do_repositorio",
+  "projectID_invalido",
+  "backup_destino_invalido",
+  "backup_caminho_invalido",
+  "guide_caminho_invalido",
+]);
+
+/** Converte erros de validação de caminho em 400 com código; retorna false se não for um deles. */
+function sendPathValidationError(res: ServerResponse, error: unknown): boolean {
+  const code = error instanceof Error ? error.message : String(error);
+  if (!PATH_VALIDATION_ERRORS.has(code)) return false;
+  send(res, 400, { error: code });
+  return true;
+}
+
+const bodyCache = new WeakMap<IncomingMessage, Promise<Record<string, unknown>>>();
+
+function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const cached = bodyCache.get(req);
+  if (cached) return cached;
+  const parsed = (async () => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const text = Buffer.concat(chunks).toString("utf8").trim();
+    if (!text) return {};
+    const value = JSON.parse(text) as unknown;
+    return value && typeof value === "object" ? (value as Record<string, unknown>) : {};
+  })();
+  bodyCache.set(req, parsed);
+  return parsed;
 }
 
 function parseUrl(req: IncomingMessage): URL | undefined {
@@ -113,10 +138,17 @@ function parseUrl(req: IncomingMessage): URL | undefined {
   }
 }
 
+function safeEqualText(a: string, b: string): boolean {
+  const left = Buffer.from(a, "utf8");
+  const right = Buffer.from(b, "utf8");
+  if (left.length !== right.length) return false;
+  return timingSafeEqual(left, right);
+}
+
 function authOK(req: IncomingMessage, token: string): boolean {
   const header = req.headers.authorization ?? "";
   if (!header.startsWith("Bearer ")) return false;
-  return header.slice("Bearer ".length) === token;
+  return safeEqualText(header.slice("Bearer ".length), token);
 }
 
 function projectRef(raw: unknown): { id: string; directory: string; remote?: string } | undefined {
@@ -152,26 +184,150 @@ function resolveProject(store: Store, raw: unknown): ProjectRow | undefined {
   return undefined;
 }
 
-const READ_ONLY_POST_PATHS = new Set([
-  "/v1/inject",
-  "/v1/search",
-  "/v1/attention",
-  "/v1/compact",
-  "/v1/rag/retrieve",
-  "/v1/telemetry",
-  "/v1/capability/issue",
-  "/v1/evidence",
-  "/v1/plans/verify",
-  "/v1/backup",
-  "/v1/backup/verify",
-]);
+type PostRoutePolicy =
+  | { kind: "public-auth" }
+  | { kind: "read" }
+  | {
+      kind: "scoped";
+      permission?: Permission;
+      permissions?: readonly Permission[];
+      /** Exige e compara o escopo declarado no corpo/query com a capability. */
+      scope?: "project-session" | "project";
+      /** /v1/evidence: corpo precisa de tool/status válidos e sessão já existente no projeto. */
+      evidence?: boolean;
+    };
 
-function requiresWriteCapability(method: string, path: string): boolean {
-  return method === "POST" && !READ_ONLY_POST_PATHS.has(path);
+/**
+ * Matriz explícita de autorização para rotas POST.
+ * - public-auth: bearer token + validação própria (emissão de capability).
+ * - read: somente bearer token (contexto/leitura; nunca grava memória/evidência/backup).
+ * - scoped: bearer token + x-memd-capability válida, vinculada a projeto/sessão, com permissão exigida.
+ * Rotas POST ausentes da matriz são negadas por padrão (403).
+ */
+export const POST_ROUTE_POLICY: Readonly<Record<string, PostRoutePolicy>> = {
+  "/v1/capability/issue": { kind: "public-auth" },
+
+  // Contexto/leitura: não aceitam escrita de memória, evidência ou backup.
+  "/v1/inject": { kind: "read" },
+  "/v1/search": { kind: "read" },
+
+  // Evidência e backup têm permissões próprias.
+  "/v1/evidence": { kind: "scoped", permission: "evidence:append", scope: "project-session", evidence: true },
+  "/v1/backup": { kind: "scoped", permission: "backup:create" },
+  "/v1/backup/verify": { kind: "scoped", permission: "backup:create" },
+
+  // Turnos e escrita de memória/contexto mutável.
+  "/v1/turn/start": { kind: "scoped", permission: "memory:write", scope: "project-session" },
+  "/v1/turn/end": { kind: "scoped", permission: "memory:write", scope: "project-session" },
+  "/v1/remember": { kind: "scoped", permission: "memory:write", scope: "project-session" },
+  "/v1/attention": { kind: "scoped", permission: "memory:write", scope: "project-session" },
+  "/v1/telemetry": { kind: "scoped", permission: "memory:write", scope: "project-session" },
+  "/v1/compact": { kind: "scoped", permission: "memory:write", scope: "project-session" },
+  "/v1/rag/retrieve": { kind: "scoped", permission: "memory:write", scope: "project" },
+  "/v1/rag/feedback": { kind: "scoped", permission: "memory:write", scope: "project" },
+  "/v1/rag/index": { kind: "scoped", permission: "memory:write", scope: "project" },
+
+  // Notas e esquecimento.
+  "/v1/notes/restore": { kind: "scoped", permission: "memory:write", scope: "project" },
+  "/v1/notes/archive": { kind: "scoped", permission: "memory:write", scope: "project" },
+  "/v1/forget": { kind: "scoped", permission: "memory:write", scope: "project" },
+  "/v1/notes/purge": {
+    kind: "scoped",
+    permissions: ["notes:purge", "ledger:admin"],
+    scope: "project",
+  },
+
+  // Tarefas, episódios, checklist, quadro e manutenção.
+  "/v1/tasks": { kind: "scoped", permission: "memory:write", scope: "project" },
+  "/v1/episodes/consolidate": { kind: "scoped", permission: "memory:write", scope: "project" },
+  "/v1/episodes/apply": { kind: "scoped", permission: "memory:write" },
+  "/v1/checklist/approve": { kind: "scoped", permission: "memory:write" },
+  "/v1/checklist/retire": { kind: "scoped", permission: "memory:write" },
+  "/v1/whiteboard": { kind: "scoped", permission: "memory:write", scope: "project" },
+  "/v1/sleep/run": { kind: "scoped", permission: "memory:write", scope: "project" },
+  "/v1/aliases/backfill": { kind: "scoped", permission: "memory:write", scope: "project" },
+  "/v1/guide/refresh": { kind: "scoped", permission: "memory:write", scope: "project" },
+  "/v1/revalidate": { kind: "scoped", permission: "memory:write", scope: "project" },
+  "/v1/graph/rebuild": { kind: "scoped", permission: "memory:write", scope: "project" },
+  "/v1/embeddings/refresh": { kind: "scoped", permission: "memory:write", scope: "project" },
+  "/v1/map/refresh": { kind: "scoped", permission: "memory:write", scope: "project" },
+  "/v1/snapshot/refresh": { kind: "scoped", permission: "memory:write", scope: "project" },
+
+  // Planos.
+  "/v1/plans": { kind: "scoped", permission: "memory:write", scope: "project" },
+  "/v1/plans/update": { kind: "scoped", permission: "memory:write", scope: "project" },
+  "/v1/plans/step": { kind: "scoped", permission: "memory:write", scope: "project" },
+  "/v1/plans/checkpoint": { kind: "scoped", permission: "memory:write", scope: "project" },
+  "/v1/plans/verify": { kind: "scoped", permission: "memory:write", scope: "project" },
+  "/v1/plans/lease": { kind: "scoped", permission: "memory:write", scope: "project" },
+  "/v1/plans/release": { kind: "scoped", permission: "memory:write", scope: "project" },
+  "/v1/plans/start": { kind: "scoped", permission: "memory:write", scope: "project" },
+  "/v1/plans/result": { kind: "scoped", permission: "memory:write", scope: "project" },
+
+  // Estratégias e especializações.
+  "/v1/strategies": { kind: "scoped", permission: "memory:write", scope: "project" },
+  "/v1/strategies/select": { kind: "scoped", permission: "memory:write", scope: "project" },
+  "/v1/strategies/apply": { kind: "scoped", permission: "memory:write", scope: "project" },
+  "/v1/strategies/validate": { kind: "scoped", permission: "memory:write" },
+  "/v1/strategies/retire": { kind: "scoped", permission: "memory:write" },
+  "/v1/agent/specializations/promote": { kind: "scoped", permission: "memory:write", scope: "project" },
+  "/v1/agent/specializations/demote": { kind: "scoped", permission: "memory:write", scope: "project" },
+
+  // Ledger Git (permissão administrativa própria).
+  "/v1/ledger/commit": { kind: "scoped", permission: "ledger:admin", scope: "project" },
+  "/v1/ledger/pull": { kind: "scoped", permission: "ledger:admin", scope: "project" },
+  "/v1/ledger/restore": { kind: "scoped", permission: "ledger:admin", scope: "project" },
+};
+
+function resolvePostPolicy(path: string): PostRoutePolicy | undefined {
+  const exact = POST_ROUTE_POLICY[path];
+  if (exact) return exact;
+  // Ações de foco (scan/observe/select/reassess/suspend/resume/explore/signals/ack) mutam estado de atenção.
+  if (path.startsWith("/v1/focus/")) return { kind: "scoped", permission: "memory:write" };
+  return undefined;
 }
+
+const VALID_EVIDENCE_STATUSES = new Set(["completed", "error", "running", "streaming"]);
+
+/** Extrai o escopo explícito (projeto/sessão) da requisição para vincular a write capability. */
+function extractScope(
+  _method: string,
+  _path: string,
+  url: URL,
+  body: Record<string, unknown>,
+): { projectID?: string; sessionID?: string } {
+  const project =
+    body.project && typeof body.project === "object" ? (body.project as Record<string, unknown>) : undefined;
+  const projectIDFromBody =
+    typeof project?.id === "string" && project.id.trim()
+      ? project.id.trim()
+      : typeof body.projectID === "string" && body.projectID.trim()
+        ? body.projectID.trim()
+        : undefined;
+  const sessionIDFromBody =
+    typeof body.sessionID === "string" && body.sessionID.trim() ? body.sessionID.trim() : undefined;
+  const projectID = projectIDFromBody ?? (url.searchParams.get("projectID")?.trim() || undefined);
+  const sessionID = sessionIDFromBody ?? (url.searchParams.get("sessionID")?.trim() || undefined);
+  return { projectID, sessionID };
+}
+
+const CAPABILITY_ISSUE_WINDOW_MS = 60_000;
+const CAPABILITY_ISSUE_MAX_PER_WINDOW = 20;
 
 export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
   const token = ensureToken(ctx.config.tokenFile);
+  const issueAttempts = new Map<string, number[]>();
+  const allowCapabilityIssue = (key: string): boolean => {
+    const ts = Date.now();
+    const recent = (issueAttempts.get(key) ?? []).filter((at) => ts - at < CAPABILITY_ISSUE_WINDOW_MS);
+    if (recent.length >= CAPABILITY_ISSUE_MAX_PER_WINDOW) {
+      issueAttempts.set(key, recent);
+      return false;
+    }
+    recent.push(ts);
+    issueAttempts.set(key, recent);
+    return true;
+  };
   const refreshSnapshotNow = (projectID: string): void => {
     if (!projectID || !ctx.config.snapshot?.enabled) return;
     try {
@@ -181,6 +337,8 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
     }
   };
   return createServer(async (req, res) => {
+    let method = "";
+    let path = "";
     try {
       const url = parseUrl(req);
       if (!url) {
@@ -192,16 +350,30 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
         return;
       }
 
-      const method = req.method ?? "GET";
-      const path = url.pathname;
+      method = req.method ?? "GET";
+      path = url.pathname;
 
       if (method === "POST" && path === "/v1/capability/issue") {
         const body = await readJson(req);
+        const remoteIP = req.socket.remoteAddress ?? "";
+        const rateKey = `${typeof body.sessionID === "string" ? body.sessionID : ""}:${remoteIP}`;
+        if (!allowCapabilityIssue(rateKey)) {
+          auditSecurity(ctx.config, {
+            kind: "capability_denied",
+            error: "capability_rate_limited",
+            agent: body.agent ?? "",
+            sessionID: body.sessionID ?? "",
+            ip: remoteIP,
+          });
+          send(res, 429, { error: "capability_rate_limited" });
+          return;
+        }
         const result = issueWriteCapability({
           sessionID: typeof body.sessionID === "string" ? body.sessionID : "",
           agent: typeof body.agent === "string" ? body.agent : undefined,
           projectID: typeof body.projectID === "string" ? body.projectID : undefined,
           parentID: typeof body.parentID === "string" && body.parentID ? body.parentID : null,
+          store: ctx.store,
         });
         if (!result.ok) {
           auditSecurity(ctx.config, {
@@ -223,18 +395,104 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
         return;
       }
 
-      if (requiresWriteCapability(method, path)) {
-        const rawHeader = req.headers["x-memd-capability"];
-        const capability = verifyWriteCapability(typeof rawHeader === "string" ? rawHeader : undefined);
-        if (!capability) {
+      if (method === "POST") {
+        const policy = resolvePostPolicy(path);
+        if (!policy) {
           auditSecurity(ctx.config, {
-            kind: "write_denied",
+            kind: "route_denied",
+            error: "rota_post_nao_permitida",
             method,
             path,
             agent: req.headers["x-memd-agent"] ?? "",
           });
-          send(res, 403, { error: "escrita_nao_autorizada" });
+          send(res, 403, { error: "rota_post_nao_permitida" });
           return;
+        }
+        if (policy.kind === "scoped") {
+          const rawHeader = req.headers["x-memd-capability"];
+          const capabilityToken = typeof rawHeader === "string" ? rawHeader : undefined;
+          const baseCapability = verifyWriteCapability(capabilityToken, { store: ctx.store });
+          if (!baseCapability) {
+            auditSecurity(ctx.config, {
+              kind: "write_denied",
+              method,
+              path,
+              agent: req.headers["x-memd-agent"] ?? "",
+            });
+            send(res, 403, { error: "escrita_nao_autorizada" });
+            return;
+          }
+          const body = await readJson(req);
+          const scope = extractScope(method, path, url, body);
+          const requiredPermissions: readonly Permission[] =
+            policy.permissions ?? (policy.permission ? [policy.permission] : []);
+          const scopeComplete =
+            (policy.scope !== "project-session" || Boolean(scope.projectID && scope.sessionID)) &&
+            (policy.scope !== "project" || Boolean(scope.projectID));
+          let capability = scopeComplete
+            ? verifyWriteCapability(capabilityToken, { ...scope, store: ctx.store })
+            : undefined;
+          let deniedPermission: Permission | undefined;
+          if (capability) {
+            for (const permission of requiredPermissions) {
+              capability = verifyWriteCapability(capabilityToken, { ...scope, permission, store: ctx.store });
+              if (!capability) {
+                deniedPermission = permission;
+                break;
+              }
+            }
+          }
+          if (!capability) {
+            const scopeValid = Boolean(scopeComplete && verifyWriteCapability(capabilityToken, { ...scope, store: ctx.store }));
+            const error = scopeValid ? "capability_permissao_negada" : "capability_escopo_invalido";
+            auditSecurity(ctx.config, {
+              kind: "write_denied",
+              error,
+              method,
+              path,
+              agent: req.headers["x-memd-agent"] ?? "",
+              capabilityProjectID: baseCapability.projectID,
+              capabilitySessionID: baseCapability.sessionID,
+              requestProjectID: scope.projectID ?? "",
+              requestSessionID: scope.sessionID ?? "",
+              permission: deniedPermission ?? requiredPermissions.join(","),
+            });
+            send(res, 403, { error });
+            return;
+          }
+          if (policy.evidence) {
+            const projectID = scope.projectID ?? "";
+            const sessionID = scope.sessionID ?? "";
+            const sessionRow = ctx.store.get<{ project_id: string }>(
+              "SELECT project_id FROM sessions WHERE id = ?",
+              [sessionID],
+            );
+            if (!sessionRow || sessionRow.project_id !== projectID) {
+              auditSecurity(ctx.config, {
+                kind: "write_denied",
+                error: "sessao_inexistente_no_projeto",
+                method,
+                path,
+                agent: req.headers["x-memd-agent"] ?? "",
+                capabilityProjectID: baseCapability.projectID,
+                capabilitySessionID: baseCapability.sessionID,
+                requestProjectID: projectID,
+                requestSessionID: sessionID,
+              });
+              send(res, 403, { error: "capability_escopo_invalido" });
+              return;
+            }
+            const tool = typeof body.tool === "string" ? body.tool.trim() : "";
+            const status = typeof body.status === "string" ? body.status.trim() : "";
+            if (!tool) {
+              send(res, 400, { error: "tool_obrigatorio" });
+              return;
+            }
+            if (!VALID_EVIDENCE_STATUSES.has(status)) {
+              send(res, 400, { error: "status_invalido" });
+              return;
+            }
+          }
         }
       }
 
@@ -328,6 +586,10 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
           projectID: typeof body.projectID === "string" && body.projectID ? body.projectID : undefined,
           config: ctx.config,
         });
+        if (!result.ok && result.error && PATH_VALIDATION_ERRORS.has(result.error)) {
+          send(res, 400, { ok: false, error: result.error });
+          return;
+        }
         send(res, 200, result);
         return;
       }
@@ -359,6 +621,7 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
         const body = await readJson(req);
         const project = projectRef(body.project);
         if (!project) return bad(res, "project_invalido");
+        assertSessionProject(ctx.store, typeof body.sessionID === "string" ? body.sessionID : "", project.id);
         if (typeof body.text === "string") await ensureQueryEmbedding(ctx.store, ctx.config, body.text, projectRef(body.project)?.id);
         const result = startTurn(ctx.store, ctx.config, {
           project,
@@ -378,6 +641,7 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
         const body = await readJson(req);
         const project = projectRef(body.project);
         if (!project) return bad(res, "project_invalido");
+        assertSessionProject(ctx.store, typeof body.sessionID === "string" ? body.sessionID : "", project.id);
         const result = endTurn(ctx.store, ctx.config, {
           project,
           sessionID: String(body.sessionID ?? ""),
@@ -403,8 +667,8 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
         if (!project) return bad(res, "project_invalido");
         const sessionID = String(body.sessionID ?? "");
         if (!sessionID) return bad(res, "session_invalido");
-        if (typeof body.query === "string") await ensureQueryEmbedding(ctx.store, ctx.config, body.query, project.id);
         const session = sessionOf(ctx.store, sessionID, project);
+        if (typeof body.query === "string") await ensureQueryEmbedding(ctx.store, ctx.config, body.query, project.id);
         const slotID = typeof body.slotID === "string" ? body.slotID : "";
         const slot = slotID ? ctx.store.get<SlotRow>("SELECT * FROM slots WHERE id = ?", [slotID]) : undefined;
         const query = typeof body.query === "string" ? body.query : (slot?.user_text ?? "");
@@ -453,6 +717,7 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
         const body = await readJson(req);
         const project = projectRef(body.project);
         if (!project) return bad(res, "project_invalido");
+        assertSessionProject(ctx.store, typeof body.sessionID === "string" ? body.sessionID : "", project.id);
         const result = attention(ctx.store, ctx.config, {
           project,
           sessionID: String(body.sessionID ?? ""),
@@ -575,8 +840,21 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
         const ids = Array.isArray(body.noteIDs) ? (body.noteIDs as string[]) : [];
         if (!projectID || ids.length === 0) return bad(res, "projectID_e_noteIDs_obrigatorios");
         if (body.confirm !== true) return bad(res, "confirmacao_obrigatoria");
+        try {
+          projectRepoDir(ctx.config, projectID);
+        } catch (error) {
+          if (sendPathValidationError(res, error)) return;
+          throw error;
+        }
+        if (!getProject(ctx.store, projectID)) return send(res, 404, { error: "projeto_inexistente" });
         const purged = purgeNotes(ctx.store, projectID, ids);
-        const ledger = resetProjectLedger(ctx.store, ctx.config, projectID);
+        let ledger;
+        try {
+          ledger = resetProjectLedger(ctx.store, ctx.config, projectID);
+        } catch (error) {
+          if (sendPathValidationError(res, error)) return;
+          throw error;
+        }
         refreshSnapshotNow(projectID);
         ctx.worker?.poke();
         send(res, 200, { ...purged, ledger });
@@ -588,6 +866,7 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
         const projectID = String(body.projectID ?? "");
         const ids = Array.isArray(body.noteIDs) ? (body.noteIDs as string[]) : [];
         if (!projectID || ids.length === 0) return bad(res, "projectID_e_noteIDs_obrigatorios");
+        if (!getProject(ctx.store, projectID)) return send(res, 404, { error: "projeto_inexistente" });
         const result = restoreNotes(ctx.store, projectID, ids, ctx.config.embeddings);
         refreshSnapshotNow(projectID);
         ctx.worker?.poke();
@@ -600,6 +879,7 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
         const projectID = String(body.projectID ?? "");
         const ids = Array.isArray(body.noteIDs) ? (body.noteIDs as string[]) : [];
         if (!projectID || ids.length === 0) return bad(res, "projectID_e_noteIDs_obrigatorios");
+        if (!getProject(ctx.store, projectID)) return send(res, 404, { error: "projeto_inexistente" });
         const result = archiveNotes(ctx.store, projectID, ids);
         refreshSnapshotNow(projectID);
         ctx.worker?.poke();
@@ -612,6 +892,8 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
         const projectID = String(body.projectID ?? "");
         const query = String(body.query ?? "");
         const noteIDs = Array.isArray(body.noteIDs) ? (body.noteIDs as string[]) : undefined;
+        if (!projectID) return bad(res, "projectID_obrigatorio");
+        if (!getProject(ctx.store, projectID)) return send(res, 404, { error: "projeto_inexistente" });
         if (body.confirm === true && (!noteIDs || noteIDs.length === 0)) return bad(res, "noteIDs_obrigatorios_para_confirmar");
         const candidates = noteIDs ?? findForgetCandidates(ctx.store, projectID, query, 10).map((note) => note.id);
         if (body.confirm === true) {
@@ -719,6 +1001,7 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
       if (method === "GET" && path === "/v1/whiteboard") {
         const projectID = url.searchParams.get("projectID") ?? "";
         const sessionID = url.searchParams.get("sessionID") ?? "";
+        assertSessionProject(ctx.store, sessionID, projectID);
         send(res, 200, { board: getBoard(ctx.store, projectID, sessionID) ?? null });
         return;
       }
@@ -727,6 +1010,7 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
         const body = await readJson(req);
         const projectID = String(body.projectID ?? "");
         const sessionID = String(body.sessionID ?? "");
+        assertSessionProject(ctx.store, sessionID, projectID);
         if (body.clear === true) {
           clearBoard(ctx.store, projectID, sessionID);
           send(res, 200, { cleared: true });
@@ -758,14 +1042,22 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
 
       if (method === "POST" && path === "/v1/guide/refresh") {
         const body = await readJson(req);
-        send(res, 200, generateGuide(ctx.store, ctx.config, String(body.projectID ?? "")));
+        try {
+          send(res, 200, generateGuide(ctx.store, ctx.config, String(body.projectID ?? "")));
+        } catch (error) {
+          if (sendPathValidationError(res, error)) return;
+          throw error;
+        }
         return;
       }
 
       if (method === "POST" && path === "/v1/compact") {
         const body = await readJson(req);
+        const projectID = String(body.projectID ?? "");
+        const sessionID = String(body.sessionID ?? "");
+        assertSessionProject(ctx.store, sessionID, projectID);
         send(res, 200, {
-          text: workingState(ctx.store, String(body.projectID ?? ""), String(body.sessionID ?? "")),
+          text: workingState(ctx.store, projectID, sessionID),
         });
         return;
       }
@@ -787,6 +1079,7 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
         const body = await readJson(req);
         const project = resolveProject(ctx.store, body.project);
         if (!project) return bad(res, "project_invalido");
+        assertSessionProject(ctx.store, typeof body.sessionID === "string" ? body.sessionID : "", project.id);
         try {
           const plan = createPlan(ctx.store, {
             projectID: project.id,
@@ -954,6 +1247,7 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
         const strategyID = String(body.strategyID ?? "");
         const projectID = String(body.projectID ?? "");
         if (!strategyID || !projectID) return bad(res, "strategyID_projectID_obrigatorios");
+        assertSessionProject(ctx.store, typeof body.sessionID === "string" ? body.sessionID : "", projectID);
         const result = selectStrategyForStep(ctx.store, {
           strategyID,
           projectID,
@@ -1017,9 +1311,11 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
         const projectID = url.searchParams.get("projectID") ?? "";
         if (!projectID) return bad(res, "projectID_obrigatorio");
         if (ctx.config.attention?.enabled === false) return bad(res, "atencao_desativada");
+        const sessionID = url.searchParams.get("sessionID") ?? undefined;
+        assertSessionProject(ctx.store, sessionID, projectID);
         send(res, 200, getAttentionState(ctx.store, ctx.config, {
           projectID,
-          sessionID: url.searchParams.get("sessionID") ?? undefined,
+          sessionID,
           agent: url.searchParams.get("agent") ?? undefined,
         }));
         return;
@@ -1029,10 +1325,12 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
         const projectID = url.searchParams.get("projectID") ?? "";
         if (!projectID) return bad(res, "projectID_obrigatorio");
         if (ctx.config.attention?.enabled === false) return bad(res, "atencao_desativada");
+        const sessionID = url.searchParams.get("sessionID") ?? undefined;
+        assertSessionProject(ctx.store, sessionID, projectID);
         send(res, 200, {
           candidates: listAttentionCandidates(ctx.store, ctx.config, {
             projectID,
-            sessionID: url.searchParams.get("sessionID") ?? undefined,
+            sessionID,
             agent: url.searchParams.get("agent") ?? undefined,
           }),
         });
@@ -1063,11 +1361,13 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
       if (method === "GET" && path === "/v1/focus/signals") {
         const projectID = url.searchParams.get("projectID") ?? "";
         if (!projectID) return bad(res, "projectID_obrigatorio");
+        const sessionID = url.searchParams.get("sessionID") ?? undefined;
+        assertSessionProject(ctx.store, sessionID, projectID);
         send(res, 200, {
           signals: listAttentionSignals(ctx.store, projectID, {
             status: url.searchParams.get("status") ?? undefined,
             kind: url.searchParams.get("kind") ?? undefined,
-            sessionID: url.searchParams.get("sessionID") ?? undefined,
+            sessionID,
             agent: url.searchParams.get("agent") ?? undefined,
             limit: Math.min(200, Math.max(1, Number(url.searchParams.get("limit") ?? 50) || 50)),
           }),
@@ -1110,6 +1410,7 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
         }
         if (!projectID) return bad(res, "projectID_obrigatorio");
         const sessionID = typeof body.sessionID === "string" ? body.sessionID : undefined;
+        assertSessionProject(ctx.store, sessionID, projectID);
         const agent = typeof body.agent === "string" ? body.agent : undefined;
         if (action === "observe") {
           const result = observeAttention(ctx.store, ctx.config, { projectID, sessionID, agent });
@@ -1246,12 +1547,14 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
       if (method === "GET" && path === "/v1/agent/context") {
         const projectID = url.searchParams.get("projectID") ?? "";
         if (!projectID) return bad(res, "projectID_obrigatorio");
+        const sessionID = url.searchParams.get("sessionID") ?? undefined;
+        assertSessionProject(ctx.store, sessionID, projectID);
         send(
           res,
           200,
           agentContext(ctx.store, ctx.config, {
             projectID,
-            sessionID: url.searchParams.get("sessionID") ?? undefined,
+            sessionID,
             agent: url.searchParams.get("agent") ?? undefined,
             query: url.searchParams.get("query") ?? undefined,
           }),
@@ -1265,6 +1568,7 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
         const planID = String(body.planID ?? "");
         const sessionID = String(body.sessionID ?? "");
         if (!projectID || !planID || !sessionID) return bad(res, "projectID_planID_sessionID_obrigatorios");
+        assertSessionProject(ctx.store, sessionID, projectID);
         const result = acquirePlanLease(
           ctx.store,
           projectID,
@@ -1288,6 +1592,7 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
         const planID = String(body.planID ?? "");
         const sessionID = String(body.sessionID ?? "");
         if (!projectID || !planID || !sessionID) return bad(res, "projectID_planID_sessionID_obrigatorios");
+        assertSessionProject(ctx.store, sessionID, projectID);
         const result = releasePlanLease(ctx.store, projectID, planID, sessionID);
         if (!result.ok) {
           send(res, result.error === "lease_de_outra_sessao" ? 409 : 400, result);
@@ -1304,6 +1609,7 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
         const planID = String(body.planID ?? "");
         const sessionID = String(body.sessionID ?? "");
         if (!projectID || !planID || !sessionID) return bad(res, "projectID_planID_sessionID_obrigatorios");
+        assertSessionProject(ctx.store, sessionID, projectID);
         const result = startPlanStep(
           ctx.store,
           projectID,
@@ -1341,6 +1647,7 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
         const planID = String(body.planID ?? "");
         const stepID = String(body.stepID ?? "");
         if (!projectID || !planID || !stepID) return bad(res, "projectID_planID_stepID_obrigatorios");
+        assertSessionProject(ctx.store, typeof body.sessionID === "string" ? body.sessionID : "", projectID);
         try {
           const next = recordPlanResult(ctx.store, projectID, planID, stepID, {
             sessionID: typeof body.sessionID === "string" && body.sessionID ? body.sessionID : undefined,
@@ -1642,9 +1949,18 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
         const lastCommitTs = typeof lastCommit?.ts === "number" ? lastCommit.ts : null;
         const lastCommitSha = typeof lastCommit?.sha === "string" ? lastCommit.sha : null;
         const lastProgressTs = typeof lastProgressRow?.ts === "number" ? lastProgressRow.ts : lastCommitTs;
+        let repo = "";
+        if (projectID) {
+          try {
+            repo = projectRepoDirForResponse(ctx.config, projectID);
+          } catch (error) {
+            if (sendPathValidationError(res, error)) return;
+            throw error;
+          }
+        }
         send(res, 200, {
           projectID,
-          repo: projectRepoDirForResponse(ctx.config, projectID),
+          repo,
           pending,
           commits,
           events: events.map((event) => ({ ...event, payload: redact(event.payload).slice(0, 500) })),
@@ -1677,9 +1993,14 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
             delayMs: 0,
           });
         }
-        const result = flushProjectLedger(ctx.store, ctx.config, project.id);
-        ctx.worker?.poke();
-        send(res, 200, result);
+        try {
+          const result = flushProjectLedger(ctx.store, ctx.config, project.id);
+          ctx.worker?.poke();
+          send(res, 200, result);
+        } catch (error) {
+          if (sendPathValidationError(res, error)) return;
+          throw error;
+        }
         return;
       }
 
@@ -1687,9 +2008,14 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
         const body = await readJson(req);
         const project = ctx.store.get<ProjectRow>("SELECT * FROM projects WHERE id = ?", [String(body.projectID ?? "")]);
         if (!project) return bad(res, "projeto_inexistente");
-        const result = syncFromGit(ctx.store, ctx.config, project.id);
-        ctx.worker?.poke();
-        send(res, 200, result);
+        try {
+          const result = syncFromGit(ctx.store, ctx.config, project.id);
+          ctx.worker?.poke();
+          send(res, 200, result);
+        } catch (error) {
+          if (sendPathValidationError(res, error)) return;
+          throw error;
+        }
         return;
       }
 
@@ -1700,7 +2026,13 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
         const entityType = String(body.entityType ?? "");
         const entityID = String(body.entityID ?? "");
         if (!projectID || !commitSha || !entityType || !entityID) return bad(res, "projectID_commitSha_entityType_entityID_obrigatorios");
-        const result = restoreFromLedger(ctx.store, ctx.config, { projectID, commitSha, entityType, entityID });
+        let result;
+        try {
+          result = restoreFromLedger(ctx.store, ctx.config, { projectID, commitSha, entityType, entityID });
+        } catch (error) {
+          if (sendPathValidationError(res, error)) return;
+          throw error;
+        }
         if (!result.restored) return send(res, 400, { error: result.reason ?? "falha_na_restauracao", ...result });
         ctx.worker?.poke();
         send(res, 200, result);
@@ -1728,7 +2060,9 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
         const cache = (usage.cache as Record<string, unknown> | undefined) ?? {};
         const sessionID = String(body.sessionID ?? "");
         let projectID = typeof body.projectID === "string" ? body.projectID : "";
-        if (!projectID && sessionID) {
+        if (projectID) {
+          assertSessionProject(ctx.store, sessionID, projectID);
+        } else if (sessionID) {
           projectID = ctx.store.get<{ project_id: string }>("SELECT project_id FROM sessions WHERE id = ?", [sessionID])?.project_id ?? "";
         }
         const id =
@@ -1854,6 +2188,17 @@ export function createApi(ctx: ApiContext): ReturnType<typeof createServer> {
       const message = error instanceof Error ? error.message : String(error);
       if (message.startsWith("JSON") || message.includes("Unexpected token")) {
         bad(res, "json_invalido");
+        return;
+      }
+      if (message === "session_projeto_divergente") {
+        auditSecurity(ctx.config, {
+          kind: "write_denied",
+          error: message,
+          method,
+          path,
+          agent: req.headers["x-memd-agent"] ?? "",
+        });
+        send(res, 403, { error: message });
         return;
       }
       send(res, 500, { error: redact(message).slice(0, 500) });

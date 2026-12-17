@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, posix, resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, posix, resolve, sep } from "node:path";
 import type { Config } from "./config.ts";
 import type { EpisodeRow, NoteRow, ProjectRow, Store, TaskRow } from "./db.ts";
 import { getPlan, renderPlanJson, renderPlanMarkdown, restorePlanSnapshot } from "./core/plans.ts";
@@ -34,12 +34,64 @@ interface LedgerEventRow {
   last_error: string | null;
 }
 
-function safeProjectDir(projectID: string): string {
-  return projectID.replace(/[^a-zA-Z0-9._-]/g, "_") || "project";
+function realPathOf(path: string): string {
+  const abs = resolve(path);
+  if (existsSync(abs)) return realpathSync(abs);
+  let current = abs;
+  const tail: string[] = [];
+  while (!existsSync(current)) {
+    const parent = dirname(current);
+    if (parent === current) return abs;
+    tail.unshift(basename(current));
+    current = parent;
+  }
+  return resolve(realpathSync(current), ...tail);
+}
+
+/**
+ * Garante que `target` esteja confinado a `root` (prefixo com separador),
+ * resolvendo symlinks via realpath quando o caminho existe. Rejeita
+ * `target === root` salvo quando `allowRoot` é explícito.
+ */
+export function assertInsideDir(
+  root: string,
+  target: string,
+  opts: { allowRoot?: boolean; code?: string } = {},
+): string {
+  const code = opts.code ?? "caminho_fora_do_repositorio";
+  const resolvedRoot = resolve(root);
+  const resolvedTarget = resolve(target);
+  const contains = (base: string, candidate: string): boolean => {
+    if (candidate === base) return Boolean(opts.allowRoot);
+    const prefix = base.endsWith(sep) ? base : `${base}${sep}`;
+    return candidate.startsWith(prefix);
+  };
+  if (!contains(resolvedRoot, resolvedTarget)) throw new Error(code);
+  const realRoot = realPathOf(resolvedRoot);
+  const realTarget = realPathOf(resolvedTarget);
+  if (!contains(realRoot, realTarget)) throw new Error(code);
+  return resolvedTarget;
+}
+
+export function safeProjectDir(projectID: string): string {
+  const raw = typeof projectID === "string" ? projectID : "";
+  const clean = raw.replace(/[^a-zA-Z0-9._-]/g, "_");
+  if (!raw || !clean) throw new Error("projectID_invalido");
+  if (clean === "." || clean === ".." || clean.includes("/") || clean.includes("\\") || clean.includes(sep)) {
+    throw new Error("caminho_fora_do_repositorio");
+  }
+  return clean;
+}
+
+function projectRepoRoot(config: Config): string {
+  return resolve(expandHome(config.git.repoDir || "~/.memd/repos"));
 }
 
 export function projectRepoDir(config: Config, projectID: string): string {
-  return resolve(expandHome(config.git.repoDir || "~/.memd/repos"), safeProjectDir(projectID));
+  const root = projectRepoRoot(config);
+  const dir = resolve(root, safeProjectDir(projectID));
+  assertInsideDir(root, dir);
+  return dir;
 }
 
 function git(dir: string, args: string[]): string {
@@ -800,7 +852,9 @@ function readdirSyncSafe(dir: string): string[] {
 
 /** Purge operation: rebuilds the local project repo from current SQLite state, erasing prior history. */
 export function resetProjectLedger(store: Store, config: Config, projectID: string): FlushResult {
+  const root = projectRepoRoot(config);
   const dir = projectRepoDir(config, projectID);
+  assertInsideDir(root, dir);
   rmSync(dir, { recursive: true, force: true });
   store.tx(() => {
     store.run("DELETE FROM ledger_sync WHERE project_id = ?", [projectID]);

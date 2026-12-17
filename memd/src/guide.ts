@@ -1,8 +1,9 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type { Config } from "./config.ts";
 import type { NoteRow, ProjectRow, Store } from "./db.ts";
-import { now, sha1 } from "./util.ts";
+import { assertInsideDir } from "./ledger.ts";
+import { expandHome, now, sha1 } from "./util.ts";
 import { segmentEpisodes } from "./core/episodes.ts";
 import { buildStableBlock } from "./core/inject.ts";
 import { mergeDuplicateNotes, recalcImportance } from "./core/notes.ts";
@@ -59,14 +60,19 @@ export function generateGuide(store: Store, config: Config, projectID: string): 
   ]);
 
   if (config.guide.mode !== "file") return { text };
-
-  const target = join(project.directory, "AGENTS.md");
+  if (!project.directory) throw new Error("guide_caminho_invalido");
+  const projectRoot = resolve(expandHome(project.directory));
+  const target = assertInsideDir(projectRoot, join(projectRoot, "AGENTS.md"), {
+    code: "guide_caminho_invalido",
+  });
   const block = `${START}\n${text}\n${END}\n`;
   try {
     if (existsSync(target)) {
       const existing = readFileSync(target, "utf8");
       if (!existing.includes(START) || !existing.includes(END)) {
-        const fallback = join(project.directory, ".memd", "AGENTS.md");
+        const fallback = assertInsideDir(projectRoot, join(projectRoot, ".memd", "AGENTS.md"), {
+          code: "guide_caminho_invalido",
+        });
         mkdirSync(dirname(fallback), { recursive: true });
         writeFileSync(fallback, block);
         return { text, written: fallback };
@@ -77,7 +83,8 @@ export function generateGuide(store: Store, config: Config, projectID: string): 
     }
     writeFileSync(target, block);
     return { text, written: target };
-  } catch {
+  } catch (error) {
+    if (error instanceof Error && error.message === "guide_caminho_invalido") throw error;
     return { text };
   }
 }

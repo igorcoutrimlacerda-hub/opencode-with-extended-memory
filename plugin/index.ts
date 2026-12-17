@@ -331,10 +331,21 @@ export default Plugin.define({
             if (event.type !== "session.step.ended") continue;
             const sessionID = typeof data.sessionID === "string" ? data.sessionID : "";
             if (!sessionID) continue;
-            const directory = event.location?.directory ?? (await sessionInfo(sessionID))?.location?.directory;
+            const session = await sessionInfo(sessionID);
+            if (!session || session.parentID || session.agent !== "software-engineer") continue;
+            const directory = event.location?.directory ?? session.location?.directory;
             const project = directory ? projectFor(directory) : undefined;
             const client = manager.current() ?? (await wake());
-            if (!client) continue;
+            if (!client || !project) continue;
+            const capabilityOK = await client
+              .ensureWriterCapability({
+                sessionID,
+                agent: session.agent,
+                projectID: project.id,
+                parentID: session.parentID,
+              })
+              .catch(() => false);
+            if (!capabilityOK) continue;
             {
               const tokens = (data.tokens as Record<string, unknown> | undefined) ?? {};
               const cache = (tokens.cache as Record<string, unknown> | undefined) ?? {};
@@ -380,33 +391,42 @@ export default Plugin.define({
     await ctx.tool.hook("execute.after", async (event) => {
       const sessionID = String(event.sessionID);
       const client = manager.current() ?? (await wake());
-      if (client) {
-        const project = await projectForSession(deps, sessionID).catch(() => undefined);
-        if (project && !String(event.tool).startsWith("memory_")) {
-          const raw = event as unknown as { result?: unknown; error?: { message?: string } };
-          const snapshot = gitSnapshot(project.directory);
-          await client
-            .recordEvidence({
-              project,
-              sessionID,
-              tool: String(event.tool),
-              status: String(event.status),
-              agent: typeof event.agent === "string" ? event.agent : undefined,
-              input: event.input,
-              output: event.status === "error" ? raw.error ?? null : raw.result ?? null,
-              branch: snapshot.branch,
-              commitSha: snapshot.commit,
-            })
-            .catch(() => undefined);
-        }
+      if (!client) return;
+      const session = await sessionInfo(sessionID);
+      const isWriter = Boolean(session && !session.parentID && session.agent === "software-engineer");
+      if (!isWriter) return;
+      const project = await projectForSession(deps, sessionID).catch(() => undefined);
+      if (!project || !session) return;
+      const capabilityOK = await client
+        .ensureWriterCapability({
+          sessionID,
+          agent: session.agent,
+          projectID: project.id,
+          parentID: session.parentID,
+        })
+        .catch(() => false);
+      if (!capabilityOK) return;
+      if (!String(event.tool).startsWith("memory_")) {
+        const raw = event as unknown as { result?: unknown; error?: { message?: string } };
+        const snapshot = gitSnapshot(project.directory);
+        await client
+          .recordEvidence({
+            project,
+            sessionID,
+            tool: String(event.tool),
+            status: String(event.status),
+            agent: typeof event.agent === "string" ? event.agent : undefined,
+            input: event.input,
+            output: event.status === "error" ? raw.error ?? null : raw.result ?? null,
+            branch: snapshot.branch,
+            commitSha: snapshot.commit,
+          })
+          .catch(() => undefined);
       }
       if (event.status !== "error") return;
       const last = attentionAt.get(sessionID) ?? 0;
       if (Date.now() - last < 15_000) return;
       attentionAt.set(sessionID, Date.now());
-      if (!client) return;
-      const project = await projectForSession(deps, sessionID);
-      if (!project) return;
       const message = event.error?.message ?? "erro";
       void client
         .attention({
